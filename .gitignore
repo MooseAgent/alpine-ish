@@ -1,0 +1,9 @@
+/out/
+/.cache/
+compat/*.o
+compat/blob.elf
+compat/blob.bin
+compat/blob_syms.h
+compat/blob_data.s
+compat/patch-libc
+*.rsa

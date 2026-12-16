@@ -1,0 +1,23 @@
+diff --git a/util/sync.c b/util/sync.c
+index 2645fe4..406477e 100644
+--- a/util/sync.c
++++ b/util/sync.c
+@@ -1,3 +1,4 @@
++#define _GNU_SOURCE // test harness: pthread_cond_clockwait
+ #include <errno.h>
+ #include <limits.h>
+ #include "kernel/task.h"
+@@ -59,11 +60,11 @@ int wait_for_ignore_signals(cond_t *cond, lock_t *lock, struct timespec *timeout
+         clock_gettime(CLOCK_MONOTONIC, &abs_timeout);
+         abs_timeout.tv_sec += timeout->tv_sec;
+         abs_timeout.tv_nsec += timeout->tv_nsec;
+-        if (abs_timeout.tv_nsec > 1000000000) {
++        if (abs_timeout.tv_nsec >= 1000000000) {
+             abs_timeout.tv_sec++;
+             abs_timeout.tv_nsec -= 1000000000;
+         }
+-        rc = pthread_cond_timedwait(&cond->cond, &lock->m, &abs_timeout);
++        rc = pthread_cond_clockwait(&cond->cond, &lock->m, CLOCK_MONOTONIC, &abs_timeout); // test-harness fix: match the iOS relative wait
+ #elif __APPLE__
+         rc = pthread_cond_timedwait_relative_np(&cond->cond, &lock->m, timeout);
+ #else

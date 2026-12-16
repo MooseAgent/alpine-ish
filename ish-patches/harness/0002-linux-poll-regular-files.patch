@@ -1,0 +1,15 @@
+diff --git a/fs/poll.c b/fs/poll.c
+index 021b67e..c7f5db4 100644
+--- a/fs/poll.c
++++ b/fs/poll.c
+@@ -370,6 +370,10 @@ static int real_poll_update(struct real_poll *real, int fd, int types, void *dat
+     int err = epoll_ctl(real->fd, EPOLL_CTL_MOD, fd, &epevent);
+     if (err < 0 && errno == ENOENT)
+         err = epoll_ctl(real->fd, EPOLL_CTL_ADD, fd, &epevent);
++    // test harness: epoll refuses regular files (EPERM); kqueue on iOS accepts
++    // them. They are always ready, which the readiness check before waiting sees.
++    if (err < 0 && errno == EPERM)
++        err = 0;
+     return err;
+ }
+ 

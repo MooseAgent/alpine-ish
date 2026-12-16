@@ -1,0 +1,11 @@
+7zip bash bat bc bind-tools binutils bzip2 cargo cmake coreutils curl delta diffutils eza fd file 
+findutils fish fzf g++ gawk gcc git git-lfs github-cli gnupg go grep gzip htop hyperfine iproute2 
+jq less linux-headers lsof lua5.4 lz4 make man-db man-pages nano neovim netcat-openbsd nodejs npm 
+openssh openssh-keygen openssl patch perl php84 pkgconf procps-ng py3-aiohttp py3-attrs 
+py3-bcrypt py3-beautifulsoup4 py3-certifi py3-charset-normalizer py3-click py3-cryptography 
+py3-dateutil py3-django py3-flask py3-httpx py3-idna py3-jinja2 py3-lxml py3-markupsafe 
+py3-matplotlib py3-msgpack py3-numpy py3-pandas py3-paramiko py3-pillow py3-pip py3-psutil 
+py3-pydantic py3-pytest py3-regex py3-requests py3-rich py3-scipy py3-setuptools py3-sqlalchemy 
+py3-tabulate py3-tqdm py3-tz py3-urllib3 py3-virtualenv py3-wheel py3-yaml py3-zstandard python3 
+rclone ripgrep rsync ruby rust screen sed socat sqlite starship strace tar tcl tmux unzip 
+util-linux vim wget xz yq-go zip zoxide zsh zstd musl-dev dropbear dropbear-dbclient bind-tools

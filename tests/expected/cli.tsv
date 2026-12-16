@@ -1,0 +1,75 @@
+# name<TAB>PASS|FAIL|FLAKY<TAB>note. Update with scripts/update-baseline.sh after a reviewed run.
+bash	PASS	
+zsh	PASS	
+fish	PASS	
+coreutils sort/uniq/cut	PASS	
+coreutils hash/base64	PASS	
+coreutils date/stat	PASS	
+coreutils cp -a/ln/mv	PASS	
+coreutils timeout	PASS	
+coreutils split/tee/nohup	PASS	
+findutils find/xargs	PASS	
+grep -P/sed -E/gawk	PASS	
+diff/patch	PASS	
+util-linux	PASS	
+file	PASS	
+less	PASS	
+bc	PASS	
+procps ps	PASS	
+procps uptime	FAIL	no /proc/loadavg in iSH
+busybox uptime/top	PASS	
+htop	PASS	
+tar gz/bz2/xz/zst	PASS	
+gzip/bzip2/xz/zstd/lz4	PASS	
+zip/unzip	PASS	
+7z	PASS	
+git local	PASS	
+git rebase/stash	PASS	
+git clone https	PASS	
+curl https	PASS	
+wget https	PASS	
+openssl	PASS	
+openssl s_server/s_client	PASS	
+ssh-keygen	PASS	
+sshd + ssh localhost	FAIL	OpenSSH 10 needs seccomp; use dropbear
+rsync local	PASS	
+gpg	PASS	
+nc listen/connect	PASS	
+socat	PASS	
+dig (no server)	PASS	
+ip addr	FAIL	no netlink route support in iSH
+lsof	PASS	
+strace	FAIL	no ptrace in iSH
+vim ex-mode	PASS	
+neovim lua	PASS	
+nano	PASS	
+tmux session	PASS	
+screen	FAIL	
+man	PASS	
+gcc C (pthreads)	PASS	
+gcc varargs codegen	FAIL	gcc miscompiles varargs calls inside iSH
+g++ C++17	PASS	
+cmake + make	PASS	
+perl	PASS	
+ruby	PASS	
+lua	PASS	
+php	PASS	
+tcl	PASS	
+sqlite3	PASS	
+go build+run	FLAKY	slow; near the timeout
+rust cargo build	PASS	
+ripgrep	PASS	
+fd	PASS	
+bat	PASS	
+eza	PASS	
+fzf filter	PASS	
+delta	PASS	
+zoxide	PASS	
+hyperfine	PASS	
+starship	PASS	
+jq	PASS	
+yq (Go)	PASS	
+gh (Go)	FLAKY	network timing
+rclone (Go)	FLAKY	network timing
+git-lfs (Go)	PASS	
+dropbear + ssh localhost	PASS	

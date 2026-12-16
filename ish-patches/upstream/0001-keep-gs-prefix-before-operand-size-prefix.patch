@@ -1,0 +1,63 @@
+diff --git a/asbestos/gen.c b/asbestos/gen.c
+index b917ab8..cbc7f75 100644
+--- a/asbestos/gen.c
++++ b/asbestos/gen.c
+@@ -39,6 +39,7 @@ void gen_start(addr_t addr, struct gen_state *state) {
+         state->jump_ip[i] = 0;
+     }
+     state->block_patch_ip = 0;
++    state->seg_gs_carry = false;
+ 
+     struct fiber_block *block = malloc(sizeof(struct fiber_block) + state->capacity * sizeof(unsigned long));
+     state->block = block;
+@@ -82,7 +83,8 @@ void gen_exit(struct gen_state *state) {
+ #define DECLARE_LOCALS \
+     dword_t addr_offset = 0; \
+     bool end_block = false; \
+-    bool seg_gs = false
++    bool seg_gs = state->seg_gs_carry; \
++    state->seg_gs_carry = false
+ 
+ #define FINISH \
+     return !end_block
+@@ -96,6 +98,7 @@ void gen_exit(struct gen_state *state) {
+ #define READMODRM if (!modrm_decode32(&state->ip, tlb, &modrm)) SEGFAULT
+ #define READADDR _READIMM(addr_offset, 32)
+ #define SEG_GS() seg_gs = true
++#define SEG_GS_CARRY() state->seg_gs_carry = seg_gs
+ 
+ // This should stay in sync with the definition of .gadget_array in gadgets.h
+ enum arg {
+diff --git a/asbestos/gen.h b/asbestos/gen.h
+index 2d8d56d..be646f3 100644
+--- a/asbestos/gen.h
++++ b/asbestos/gen.h
+@@ -4,6 +4,7 @@
+ #include "asbestos/asbestos.h"
+ #include "emu/tlb.h"
+ 
++#include <stdbool.h>
+ struct gen_state {
+     addr_t ip;
+     addr_t orig_ip;
+@@ -13,6 +14,7 @@ struct gen_state {
+     unsigned capacity;
+     unsigned jump_ip[2];
+     unsigned block_patch_ip; // for call/call_indir gadgets
++    bool seg_gs_carry; // gs prefix seen before an operand-size prefix
+ };
+ 
+ void gen_start(addr_t addr, struct gen_state *state);
+diff --git a/emu/decode.h b/emu/decode.h
+index 00a075f..9dd3eae 100644
+--- a/emu/decode.h
++++ b/emu/decode.h
+@@ -699,6 +699,8 @@ restart:
+                    break;
+ 
+         case 0x66:
++            // keep a gs prefix that came before the operand-size prefix
++            SEG_GS_CARRY();
+ #if OP_SIZE == 32
+             TRACE("entering 16 bit mode\n");
+             return glue(DECODER_NAME, 16)(DECODER_PASS_ARGS);

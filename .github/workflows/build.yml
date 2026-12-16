@@ -1,0 +1,115 @@
+# Builds, tests and releases the image.
+#  - daily: build when Alpine has a new point release (or COMPAT_VERSION
+#    changed); full tests + launch sweep before releasing
+#  - weekly: re-test the newest release against today's Alpine packages,
+#    to catch packages that stopped working in iSH (fails the run)
+#  - pull requests and pushes: build and smoke-test, no release
+name: build
+on:
+  schedule:
+    - cron: "17 7 * * *"     # daily
+    - cron: "43 9 * * 0"     # weekly re-test
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Build even if a release exists"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: ["compat/**", "scripts/**", "tests/**", "config.env", "ish-patches/**"]
+  pull_request:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      versions: ${{ steps.plan.outputs.versions }}
+      mode: ${{ steps.plan.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" = schedule ] && [ "${{ github.event.schedule }}" = "43 9 * * 0" ]; then
+            mode=retest; all=--all
+          elif [ "${{ github.event_name }}" = schedule ] || [ "${{ github.event_name }}" = workflow_dispatch ]; then
+            mode=release; all=; [ "${{ inputs.force }}" = true ] && all=--all
+          else
+            mode=check; all=--all
+          fi
+          v=$(scripts/check-upstream.sh $all | jq -R . | jq -sc .)
+          echo "versions=$v" >> "$GITHUB_OUTPUT"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "mode $mode, versions $v"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.versions != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJson(needs.plan.outputs.versions) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools for building iSH
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq clang lld meson ninja-build libarchive-dev libsqlite3-dev
+      - name: Cache downloads and the iSH build
+        uses: actions/cache@v4
+        with:
+          path: .cache
+          key: cache-${{ hashFiles('config.env', 'ish-patches/**') }}-${{ matrix.version }}
+          restore-keys: cache-${{ hashFiles('config.env', 'ish-patches/**') }}-
+      - name: Build image
+        run: scripts/build-image.sh ${{ matrix.version }}
+      - name: Test (smoke)
+        if: needs.plan.outputs.mode == 'check'
+        run: scripts/test.sh smoke ${{ matrix.version }}
+      - name: Test (full)
+        if: needs.plan.outputs.mode != 'check'
+        run: scripts/test.sh full ${{ matrix.version }}
+      - name: Launch sweep
+        if: needs.plan.outputs.mode != 'check'
+        run: scripts/sweep.sh ${{ matrix.version }}
+      - name: Reports
+        if: always()
+        run: |
+          d=out/${{ matrix.version }}
+          [ -d "$d/report" ] && tar -czf "$d/report.tar.gz" -C "$d" report || true
+          cat "$d/report/summary.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          cat "$d/report/sweep.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: image-${{ matrix.version }}
+          path: |
+            out/${{ matrix.version }}/*.tar.gz
+            out/${{ matrix.version }}/*.sha256
+            out/${{ matrix.version }}/*.apk
+            out/${{ matrix.version }}/manifest
+          retention-days: 14
+      - name: Release
+        if: needs.plan.outputs.mode == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          . scripts/lib.sh
+          v=${{ matrix.version }}
+          d=out/$v
+          scripts/release-notes.sh "$v" > "$d/notes.md"
+          gh release create "$(release_tag "$v")" --title "Alpine $v for iSH (compat $COMPAT_VERSION)" \
+            --notes-file "$d/notes.md" --latest \
+            "$d/$IMAGE_NAME-$v-x86.tar.gz" "$d/$IMAGE_NAME-$v-x86.tar.gz.sha256" \
+            "$d"/ish-compat-*.apk "$d/manifest" "$d/report.tar.gz"

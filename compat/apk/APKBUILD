@@ -1,0 +1,29 @@
+# ish-compat: patches musl's libc on the device for iSH; see compat/patch-libc.c
+pkgname=ish-compat
+pkgver=@VERSION@
+pkgrel=0
+pkgdesc="iSH compatibility layer, kept in musl's libc by an apk trigger"
+url="https://github.com/@REPO@"
+arch="x86"
+license="MIT"
+depends="musl"
+makedepends="gcc musl-dev make binutils"
+install="$pkgname.post-install $pkgname.pre-deinstall"
+triggers="$pkgname.trigger=/lib"
+options="!check !strip !fhs"
+source=""
+builddir="$srcdir/compat"
+
+prepare() {
+	default_prepare
+	cp -r "$startdir/src-compat" "$builddir"
+}
+
+build() {
+	make -C "$builddir" clean all
+}
+
+package() {
+	install -Dm755 "$builddir/patch-libc" "$pkgdir/usr/libexec/ish-compat/patch-libc"
+	install -Dm644 "$startdir/ish-compat.sh" "$pkgdir/etc/profile.d/ish-compat.sh"
+}

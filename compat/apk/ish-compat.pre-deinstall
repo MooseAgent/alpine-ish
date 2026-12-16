@@ -1,0 +1,4 @@
+#!/bin/sh
+# Restore musl's libc exactly as Alpine shipped it.
+/usr/libexec/ish-compat/patch-libc --undo /lib/ld-musl-i386.so.1
+exit 0

@@ -1,0 +1,74 @@
+/* Parts of the blob that replace libc facilities it cannot use: the
+ * blob runs before (and inside) musl, so it calls no libc function. */
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/socket.h>
+#include "ish_blob.h"
+
+#define hidden __attribute__((visibility("hidden")))
+hidden long __ish_raw(long, long, long, long, long, long, long);
+extern hidden struct ish_blob_hdr __ish_hdr;
+
+/* GCC may emit calls to these for struct copies and initialisers */
+hidden void *memcpy(void *restrict d, const void *restrict s, size_t n)
+{
+	unsigned char *a = d;
+	const unsigned char *b = s;
+	while (n--) *a++ = *b++;
+	return d;
+}
+
+hidden void *memset(void *d, int c, size_t n)
+{
+	unsigned char *a = d;
+	while (n--) *a++ = (unsigned char)c;
+	return d;
+}
+
+#define NR_getsockopt 365
+#define NR_getsockname 367
+
+/* recvmsg: patch-libc points libc's exported recvmsg symbol here.
+ * iSH fails recvmsg with EINVAL when it cannot convert the sender address
+ * of an unnamed AF_UNIX peer, after it has taken the data and any passed
+ * fds. For connected AF_UNIX stream sockets (and seqpacket ones, which
+ * the fixup turns into stream sockets) the peer address carries nothing,
+ * so ask for none and report an empty one, as Linux does for unnamed
+ * peers. Datagram sockets keep the address. Everything else goes straight
+ * to musl's recvmsg, which keeps its cancellation and cmsg handling. */
+long __ish_recvmsg(int fd, struct msghdr *m, int flags)
+{
+	long (*real)(int, struct msghdr *, int) =
+		(long (*)(int, struct msghdr *, int))((char *)&__ish_hdr + __ish_hdr.recvmsg_rel);
+	if (!m || !m->msg_name) return real(fd, m, flags);
+	struct { unsigned short family; char rest[126]; } ss;
+	unsigned sl = sizeof ss;
+	int type = 0;
+	unsigned tl = sizeof type;
+	if (__ish_raw(NR_getsockname, fd, (long)&ss, (long)&sl, 0, 0, 0) || sl < 2 || ss.family != AF_UNIX
+	    || __ish_raw(NR_getsockopt, fd, SOL_SOCKET, SO_TYPE, (long)&type, (long)&tl, 0)
+	    || type == SOCK_DGRAM)
+		return real(fd, m, flags);
+	void *name = m->msg_name;
+	m->msg_name = 0;
+	long r = real(fd, m, flags);
+	m->msg_name = name;
+	if (r >= 0) m->msg_namelen = 0;
+	return r;
+}
+
+hidden void *memmove(void *d, const void *s, size_t n)
+{
+	unsigned char *a = d;
+	const unsigned char *b = s;
+	if (a < b) while (n--) *a++ = *b++;
+	else { a += n; b += n; while (n--) *--a = *--b; }
+	return d;
+}
+
+hidden void *memchr(const void *s, int c, size_t n)
+{
+	const unsigned char *a = s;
+	for (; n; n--, a++) if (*a == (unsigned char)c) return (void *)a;
+	return 0;
+}

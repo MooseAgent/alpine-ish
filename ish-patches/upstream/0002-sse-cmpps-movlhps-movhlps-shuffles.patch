@@ -1,0 +1,125 @@
+diff --git a/emu/decode.h b/emu/decode.h
+index 9dd3eae4..50e711ed 100644
+--- a/emu/decode.h
++++ b/emu/decode.h
+@@ -234,8 +234,12 @@ restart:
+                            READMODRM; XADD(modrm_reg, modrm_val,8); break;
+                 case 0xc1: TRACEI("xadd reg, modrm");
+                            READMODRM; XADD(modrm_reg, modrm_val,oz); break;
+-                case 0xc2: TRACEI("cmppd xmm:modrm, xmm, imm8");
+-                           READMODRM; READIMM8; V_OP_IMM(fcmp_p, xmm_modrm_val, xmm_modrm_reg,64); break;
++                case 0xc2: READMODRM; READIMM8;
++                           if (OP_SIZE == 16) { TRACEI("cmppd xmm:modrm, xmm, imm8");
++                                                V_OP_IMM(fcmp_pd, xmm_modrm_val, xmm_modrm_reg,128); }
++                           else { TRACEI("cmpps xmm:modrm, xmm, imm8");
++                                  V_OP_IMM(fcmp_ps, xmm_modrm_val, xmm_modrm_reg,128); }
++                           break;
+ 
+                 case 0xc7: READMODRM_MEM; switch (modrm.opcode) {
+                                case 1: TRACEI("cmpxchg8b modrm");
+@@ -485,16 +489,24 @@ restart:
+                            READMODRM; VMOV(xmm_modrm_val, xmm_modrm_reg,128); break;
+                 case 0x11: TRACEI("movups xmm, xmm:modrm");
+                            READMODRM; VMOV(xmm_modrm_reg, xmm_modrm_val,128); break;
+-                case 0x12: TRACEI("movlps xmm, modrm");
+-                           READMODRM; V_OP(movl_p, modrm_val, xmm_modrm_reg,64); break;
++                case 0x12: READMODRM;
++                           if (modrm.type == modrm_reg) { TRACEI("movhlps xmm, xmm");
++                               V_OP(movhl_ps, xmm_modrm_val, xmm_modrm_reg,128); }
++                           else { TRACEI("movlps xmm, modrm");
++                               V_OP(movl_p, modrm_val, xmm_modrm_reg,64); }
++                           break;
+                 case 0x13: TRACEI("movlps modrm, xmm");
+                            READMODRM; V_OP(movl_pm, xmm_modrm_reg, modrm_val,64); break;
+                 case 0x14: TRACEI("unpcklps xmm, xmm:modrm");
+                            READMODRM; V_OP(unpackl_ps, xmm_modrm_val, xmm_modrm_reg,128); break;
+                 case 0x15: TRACEI("unpckhps xmm, xmm:modrm");
+                            READMODRM; V_OP(unpackh_ps, xmm_modrm_val, xmm_modrm_reg,128); break;
+-                case 0x16: TRACEI("movhps xmm, modrm");
+-                           READMODRM; V_OP(movh_p, modrm_val, xmm_modrm_reg,64); break;
++                case 0x16: READMODRM;
++                           if (modrm.type == modrm_reg) { TRACEI("movlhps xmm, xmm");
++                               V_OP(movlh_ps, xmm_modrm_val, xmm_modrm_reg,128); }
++                           else { TRACEI("movhps xmm, modrm");
++                               V_OP(movh_p, modrm_val, xmm_modrm_reg,64); }
++                           break;
+                 case 0x17: TRACEI("movhps modrm, xmm");
+                            READMODRM; V_OP(movh_pm, xmm_modrm_reg, modrm_val,64); break;
+                 case 0x2e: TRACEI("ucomiss xmm, xmm:modrm");
+diff --git a/emu/vec.c b/emu/vec.c
+index 2cf1f1aa..d0dd4ee7 100644
+--- a/emu/vec.c
++++ b/emu/vec.c
+@@ -388,6 +388,16 @@ void vec_fcmp_p64(NO_CPU, const union xmm_reg *src, union xmm_reg *dst, uint8_t
+         dst->qw[i] = cmpd(dst->f64[i], src->f64[i], type) ? -1 : 0;
+     }
+ }
++// cmppd and cmpps compare all 128 bits (vec_fcmp_p64 used to serve both,
++// so cmpps compared floats as doubles)
++void vec_fcmp_pd128(struct cpu_state *cpu, const union xmm_reg *src, union xmm_reg *dst, uint8_t type) {
++    vec_fcmp_p64(cpu, src, dst, type);
++}
++void vec_fcmp_ps128(NO_CPU, const union xmm_reg *src, union xmm_reg *dst, uint8_t type) {
++    for (size_t i = 0; i < sizeof(dst->f32) / sizeof(*dst->f32); ++i) {
++        dst->u32[i] = cmps(dst->f32[i], src->f32[i], type) ? -1 : 0;
++    }
++}
+ 
+ // come to the dark side of macros
+ #define _ISNAN_int32_t(x) false
+@@ -532,15 +542,19 @@ void vec_shuffle_d128(NO_CPU, const union xmm_reg *src, union xmm_reg *dst, uint
+     for (int i = 0; i < 4; i++)
+         dst->u32[i] = src_copy.u32[(encoding >> (i*2)) % 4];
+ }
++// read both operands before writing: dst is also a source, and src may
++// be the same register
+ void vec_shuffle_ps128(NO_CPU, const union xmm_reg *src, union xmm_reg *dst, uint8_t encoding) {
+-    dst->u32[0] = dst->u32[(encoding >> 0) & 3];
+-    dst->u32[1] = dst->u32[(encoding >> 2) & 3];
+-    dst->u32[2] = src->u32[(encoding >> 4) & 3];
+-    dst->u32[3] = src->u32[(encoding >> 6) & 3];
++    union xmm_reg s = *src, d = *dst;
++    dst->u32[0] = d.u32[(encoding >> 0) & 3];
++    dst->u32[1] = d.u32[(encoding >> 2) & 3];
++    dst->u32[2] = s.u32[(encoding >> 4) & 3];
++    dst->u32[3] = s.u32[(encoding >> 6) & 3];
+ }
+ void vec_shuffle_pd128(NO_CPU, const union xmm_reg *src, union xmm_reg *dst, uint8_t encoding) {
+-    dst->qw[0] = dst->qw[(encoding >> 0) & 1];
+-    dst->qw[1] = src->qw[(encoding >> 1) & 1];
++    union xmm_reg s = *src, d = *dst;
++    dst->qw[0] = d.qw[(encoding >> 0) & 1];
++    dst->qw[1] = s.qw[(encoding >> 1) & 1];
+ }
+ 
+ void vec_movmask_b128(NO_CPU, const union xmm_reg *src, uint32_t *dst) {
+@@ -570,6 +584,14 @@ void vec_movh_p64(NO_CPU, const uint64_t *src, union xmm_reg *dst) {
+ void vec_movh_pm64(NO_CPU, const union xmm_reg *src, uint64_t *dst) {
+     *dst = src->qw[1];
+ }
++// register forms of 0f 12 and 0f 16, which used to read the general
++// register as if it were a memory operand
++void vec_movhl_ps128(NO_CPU, const union xmm_reg *src, union xmm_reg *dst) {
++    dst->qw[0] = src->qw[1];
++}
++void vec_movlh_ps128(NO_CPU, const union xmm_reg *src, union xmm_reg *dst) {
++    dst->qw[1] = src->qw[0];
++}
+ 
+ void vec_insert_w128(NO_CPU, const uint32_t *src, union xmm_reg *dst, uint8_t index) {
+     dst->u16[index % 8] = (uint16_t)*src;
+diff --git a/emu/vec.h b/emu/vec.h
+index 78dc4e07..4627f317 100644
+--- a/emu/vec.h
++++ b/emu/vec.h
+@@ -138,6 +138,10 @@ void vec_single_ucomi64(struct cpu_state *cpu, const double *src, const double *
+ void vec_single_fcmp64(NO_CPU, const double *src, union xmm_reg *dst, uint8_t type);
+ void vec_single_fcmp32(NO_CPU, const float *src, union xmm_reg *dst, uint8_t type);
+ void vec_fcmp_p64(NO_CPU, const union xmm_reg *src, union xmm_reg *dst, uint8_t type);
++void vec_movhl_ps128(NO_CPU, const union xmm_reg *src, union xmm_reg *dst);
++void vec_movlh_ps128(NO_CPU, const union xmm_reg *src, union xmm_reg *dst);
++void vec_fcmp_pd128(struct cpu_state *cpu, const union xmm_reg *src, union xmm_reg *dst, uint8_t type);
++void vec_fcmp_ps128(NO_CPU, const union xmm_reg *src, union xmm_reg *dst, uint8_t type);
+ 
+ void vec_cvtsi2sd32(NO_CPU, const int32_t *src, double *dst);
+ void vec_cvttsd2si64(NO_CPU, const double *src, int32_t *dst);

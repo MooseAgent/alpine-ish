@@ -1,0 +1,13 @@
+# Packages whose programs the launch sweep (scripts/sweep.sh) starts with
+# --version, in iSH and natively, to catch crashes across a wide set of
+# common Alpine software. Keep it to command-line tools people use.
+7zip aria2 bash bat bc bind-tools binutils bison btop busybox-extras bzip2 ca-certificates
+cmake coreutils cpio curl delta diffutils dos2unix dropbear e2fsprogs entr exiftool
+eza fd ffmpeg file findutils fish flex fzf g++ gawk gcc gdb gettext git git-lfs github-cli
+gnupg go gzip helix htop httpie hyperfine imagemagick inotify-tools iperf3 iproute2 iputils
+jq lazygit less lftp libarchive-tools lsof lua5.4 lynx lz4 m4 make man-db mc mosh
+mtr nano ncdu neovim net-tools netcat-openbsd nginx nmap nodejs npm openssh-client-default openssl
+parallel patch pciutils perl php84 pigz procps-ng pv py3-pip python3 rclone
+redis restic ripgrep rsync ruby rust cargo screen sed socat sqlite starship
+strace sudo tar tcpdump tig tmux tree unzip util-linux vim w3m wget whois xz yq-go zip zoxide
+zsh zstd sd dust jless mailcap hugo croc age minisign sops doas lighttpd

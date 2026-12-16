@@ -1,0 +1,41 @@
+# name<TAB>PASS|FAIL|FLAKY<TAB>note. Update with scripts/update-baseline.sh after a reviewed run.
+threading_timed	PASS	
+concurrent_threads	PASS	
+multiprocessing_default	FAIL	forkserver fd passing loses fds
+multiprocessing_spawn	FLAKY	
+multiprocessing_fork	FAIL	
+process_pool_executor	FLAKY	hangs at times; forkserver fd passing (docs/ish-bugs.md)
+subprocess_basic	PASS	
+asyncio_stack	PASS	
+sockets_select	PASS	
+fd_passing	PASS	
+ssl_https	PASS	
+compression	PASS	
+sqlite_stdlib	PASS	
+hashing_crypto_stdlib	PASS	
+ctypes_libc	PASS	
+decimal_fractions_math	PASS	
+venv_pip_pure	PASS	
+pip_build_c_extension	FAIL	gcc varargs bug
+curses_readline	PASS	
+requests_https	PASS	
+httpx_async	PASS	
+aiohttp_server_client	PASS	
+numpy_core	FAIL	iSH runs cmpps as cmppd
+pandas_core	PASS	
+scipy_core	PASS	
+matplotlib_png	PASS	
+pillow_formats	PASS	
+lxml_bs4	PASS	
+yaml_jinja_markupsafe	PASS	
+click_rich_tabulate_tqdm	PASS	
+flask_app	PASS	
+django_check	PASS	
+sqlalchemy_orm	PASS	
+psutil_info	FAIL	no /proc/loadavg
+cryptography_lib	PASS	
+bcrypt_lib	PASS	
+paramiko_keys	PASS	
+pydantic_models	PASS	
+misc_c_extensions	PASS	
+pytest_run	PASS	

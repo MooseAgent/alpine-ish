@@ -1,0 +1,1 @@
+bash coreutils findutils tar xz zstd bzip2 gzip git curl openssl openssh-keygen tmux vim gcc musl-dev ripgrep fd jq sqlite perl python3 bind-tools nodejs

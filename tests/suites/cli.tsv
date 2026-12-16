@@ -1,0 +1,81 @@
+# --- shells and core utilities
+bash	smoke	ok-bash	bash -c 'declare -A m=([a]=1); arr=(1 2 3); echo ok-bash ${#arr[@]} ${m[a]}; read -r x <<< "hi"; [ "$x" = hi ]'
+zsh	full	ok-zsh	zsh -c 'typeset -A m; m[a]=1; print ok-zsh $m[a]'
+fish	full	ok-fish	fish -c 'set -l x 1 2 3; echo ok-fish (count $x)'
+coreutils sort/uniq/cut	smoke	3	seq 1 1000 | shuf | sort -n | tail -1 | grep -q 1000 && printf 'a,b\na,c\nb,d\n' | cut -d, -f1 | sort | uniq | wc -l | grep -q 2 && echo 3
+coreutils hash/base64	full	ok	echo hi > f && sha256sum f | grep -q 98ea6e4f216f2fb4b69fff9b3a44842c38686ca685f3f55dc48c5d3fb1107be4 && base64 f | base64 -d | grep -q hi && b2sum f >/dev/null && echo ok
+coreutils date/stat	full	2024-02-29	date -u -d '2024-02-28 + 1 day' +%F && stat -c %s /etc/passwd
+coreutils cp -a/ln/mv	full	ok	mkdir -p a/b && echo x > a/b/c && ln -s c a/b/l && cp -a a a2 && mv a2 a3 && [ -L a3/b/l ] && [ "$(cat a3/b/l)" = x ] && echo ok
+coreutils timeout	smoke	ok	timeout 1 sleep 5; [ $? = 124 ] && timeout 5 true && echo ok
+coreutils split/tee/nohup	full	ok	seq 100 > s && split -l 10 s p_ && ls p_* | wc -l | grep -q 10 && echo t | tee t1 >/dev/null && nohup true >/dev/null 2>&1 && echo ok
+findutils find/xargs	full	50	mkdir -p fx && seq 50 | xargs -P 4 -I{} touch fx/f{} && find fx -type f -newer /etc/passwd | wc -l
+grep -P/sed -E/gawk	full	ok	echo 'abc123' | grep -Pq '\d{3}' && echo 'a-b' | sed -E 's/(a)-(b)/\2\1/' | grep -q ba && gawk 'BEGIN{printf "%.2f\n", atan2(0,-1)}' | grep -q 3.14 && echo ok
+diff/patch	full	ok	printf 'a\nb\n' > o && printf 'a\nc\n' > n && diff -u o n > d.patch; patch o < d.patch >/dev/null && cmp o n && echo ok
+util-linux	full	ok	column -t </etc/fstab >/dev/null 2>&1; uuidgen | grep -q - && getopt -T; [ $? = 4 ] && echo ok
+file	full	ELF	file -b /bin/busybox
+less	full	hello	echo hello | less -FX
+bc	full	3.14159	echo 'scale=10; 4*a(1)' | bc -l
+procps ps	full	PID	ps -eo pid,comm | head -3
+procps uptime	full	load average	uptime
+busybox uptime/top	smoke	load average	busybox uptime && busybox top -bn1 | head -3 >/dev/null
+htop	full	htop	htop --version
+# --- archives and compression
+tar gz/bz2/xz/zst	smoke	ok	mkdir -p arc && seq 1 20000 > arc/f && for z in z j J; do tar c${z}f a.t$z arc && tar t${z}f a.t$z | grep -q arc/f; done && tar --zstd -cf a.tzst arc && tar --zstd -tf a.tzst >/dev/null && echo ok
+gzip/bzip2/xz/zstd/lz4	full	ok	seq 1 50000 > c && for c in gzip bzip2 xz zstd lz4; do $c -c c > c.$c && $c -dc c.$c | cmp - c || exit 1; done && echo ok
+zip/unzip	full	ok	seq 1 1000 > z1 && zip -q z.zip z1 && rm z1 && unzip -q z.zip && wc -l < z1 | grep -q 1000 && echo ok
+7z	full	Everything is Ok	seq 1 1000 > s7 && 7z a -bd s7.7z s7
+# --- vcs, network clients, crypto
+git local	smoke	ok	rm -rf r && git init -q r && cd r && git config user.email a@b && git config user.name a && echo 1 > f && git add f && git commit -qm 1 && git checkout -qb br && echo 2 > f && git commit -qam 2 && git checkout -q - && git merge -q br && git log --oneline | wc -l | grep -q 2 && git gc -q && git fsck --no-progress && echo ok
+git rebase/stash	full	ok	rm -rf r2 && git init -q r2 && cd r2 && git config user.email a@b && git config user.name a && echo 1>f && git add f && git commit -qm a && echo 2>g && git add g && git stash -q && git stash pop -q && git commit -qm b && git rebase -q HEAD~1 && echo ok
+git clone https	full	ok	rm -rf c && git clone -q --depth 1 https://github.com/jqlang/jq.git c && [ -f c/README.md ] && echo ok
+curl https	smoke	200	curl -sS -o /dev/null -w '%{http_code}' https://dl-cdn.alpinelinux.org/alpine/
+wget https	full	ok	wget -q -O w.html https://dl-cdn.alpinelinux.org/alpine/ && grep -q latest-stable w.html && echo ok
+openssl	smoke	OK	openssl req -x509 -newkey rsa:2048 -nodes -keyout k.pem -out c.pem -days 1 -subj /CN=t 2>/dev/null && echo data > d && openssl dgst -sha256 -sign k.pem -out d.sig d && openssl x509 -in c.pem -pubkey -noout > pub.pem && openssl dgst -sha256 -verify pub.pem -signature d.sig d && openssl enc -aes-256-cbc -pbkdf2 -k pw -in d -out d.enc && openssl enc -d -aes-256-cbc -pbkdf2 -k pw -in d.enc | grep -q data
+openssl s_server/s_client	full	Verify return code: 0	openssl req -x509 -newkey rsa:2048 -nodes -keyout k.pem -out c.pem -days 1 -subj /CN=localhost 2>/dev/null; openssl s_server -quiet -accept 4433 -cert c.pem -key k.pem -www >/dev/null 2>&1 & sleep 3; echo | openssl s_client -connect 127.0.0.1:4433 -CAfile c.pem -verify_hostname localhost 2>/dev/null | grep 'Verify return'; kill $!
+ssh-keygen	smoke	ok	rm -f idk* && ssh-keygen -q -t ed25519 -N '' -f idk && ssh-keygen -q -t rsa -b 2048 -N '' -f idk2 && ssh-keygen -lf idk.pub >/dev/null && echo ok
+sshd + ssh localhost	full	ssh-ok	[ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key; mkdir -p ~/.ssh && rm -f ~/.ssh/id_ed25519* && ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519 && cp ~/.ssh/id_ed25519.pub ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && sed -i 's/^root:!/root:*/;s/^root::/root:*:/' /etc/shadow; /usr/sbin/sshd -p 2222 -h /etc/ssh/ssh_host_ed25519_key -o PidFile=/root/t/sshd.pid; sleep 2; ssh -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes root@127.0.0.1 'echo ssh-ok' 2>&1; kill $(cat sshd.pid) 2>/dev/null
+rsync local	full	ok	rm -rf rs1 rs2 && mkdir -p rs1/d && seq 1000 > rs1/d/f && rsync -a rs1/ rs2/ && cmp rs1/d/f rs2/d/f && echo ok
+gpg	full	Good signature	rm -rf gh && mkdir -m 700 gh && export GNUPGHOME=$PWD/gh && gpg --batch --pinentry-mode loopback --passphrase '' --quick-gen-key t@example.org ed25519 sign 1d 2>/dev/null && echo msg > m && gpg --batch -q --sign m && gpg --verify m.gpg 2>&1; gpgconf --kill all
+# --- network tools inside iSH
+nc listen/connect	full	ncok	(nc -l -p 7001 > ncout &) ; sleep 1; echo ncok | nc -N 127.0.0.1 7001; sleep 1; cat ncout
+socat	full	sok	(socat -u TCP-LISTEN:7002,reuseaddr OPEN:sout,creat &) ; sleep 1; echo sok | socat -u - TCP:127.0.0.1:7002; sleep 1; cat sout
+dig (no server)	smoke	no servers could be reached	dig @127.0.0.1 +time=1 +tries=1 example.com; true
+ip addr	full	inet	ip addr
+lsof	full	COMMAND	lsof -p $$ | head -2
+strace	full	write	strace -f -e trace=write echo hi
+# --- editors and terminal multiplexers
+vim ex-mode	smoke	ok	printf 'a\nb\n' > v.txt && vim -Es -c '%s/b/c/' -c 'wq' v.txt && grep -q c v.txt && echo ok
+neovim lua	full	42	nvim --headless -c 'lua io.write(tostring(6*7))' -c q
+nano	full	nano	nano --version
+tmux session	smoke	tmux-ok	tmux kill-server 2>/dev/null; tmux new -d -s t -x 80 -y 24 && tmux send-keys -t t 'echo tmux-ok' Enter && sleep 2 && tmux capture-pane -pt t | grep tmux-ok; tmux kill-server
+screen	full	scr	screen -dmS s sh -c 'echo scr > scr.out' && sleep 2 && cat scr.out
+man	full	open	man -P cat 2 open 2>/dev/null | head -5
+# --- languages and build tools
+gcc C (pthreads)	smoke	c-ok	printf '#include <stdio.h>\n#include <pthread.h>\nvoid*f(void*a){return a;}\nint main(){pthread_t t;pthread_create(&t,0,f,0);pthread_join(t,0);puts("c-ok");}\n' > h.c && gcc -O2 h.c -o h -lpthread && ./h
+gcc varargs codegen	full	80 0 7 0 0	printf '#include <stdio.h>\n#include <stdarg.h>\nlong f(long n,...){va_list ap;va_start(ap,n);for(int i=0;i<5;i++)printf("%%lx ",va_arg(ap,long));va_end(ap);puts("");return 0;}\nint main(){f(240,128,0,7,0,0);return 0;}\n' > va2.c && gcc -O0 va2.c -o va2 && ./va2
+g++ C++17	full	cxx-ok	printf '#include <iostream>\n#include <map>\n#include <thread>\n#include <string>\nint main(){std::map<std::string,int> m{{"a",1}};std::thread t([&]{m["b"]=2;});t.join();std::cout<<"cxx-ok "<<m.size()<<"\\n";}\n' > x.cc && g++ -std=c++17 -O1 x.cc -o x -pthread && ./x
+cmake + make	full	cm-ok	rm -rf cm && mkdir -p cm && cd cm && printf 'cmake_minimum_required(VERSION 3.10)\nproject(t C)\nadd_executable(t t.c)\n' > CMakeLists.txt && printf 'int main(){return 0;}\n' > t.c && cmake -S . -B b >/dev/null && make -C b >/dev/null && ./b/t && echo cm-ok
+perl	smoke	perl-ok	perl -MJSON::PP -MDigest::SHA=sha1_hex -e 'print "perl-ok ", sha1_hex("x"), "\n"'
+ruby	full	ruby-ok	ruby -rjson -e 't=Thread.new{ [1,2,3].sum }; puts "ruby-ok #{t.value} #{JSON.generate({a: 1})}"'
+lua	full	lua-ok	lua5.4 -e 'print("lua-ok", string.format("%.1f", math.pi))'
+php	full	php-ok	php84 -r 'echo "php-ok ", json_encode(["a"=>1]), "\n";'
+tcl	full	tcl-ok	echo 'puts "tcl-ok [expr {2**10}]"' | tclsh
+sqlite3	smoke	3	sqlite3 :memory: 'create table t(x); insert into t values(1),(2),(3); select count(*) from t;'
+go build+run	full	go-ok	rm -rf gp && mkdir gp && cd gp && printf 'package main\nimport ("fmt";"sync")\nfunc main(){var wg sync.WaitGroup;for i:=0;i<4;i++{wg.Add(1);go func(){defer wg.Done()}()};wg.Wait();fmt.Println("go-ok")}\n' > m.go && GOCACHE=/root/t/gc GOFLAGS=-mod=mod go run m.go
+rust cargo build	full	rs-ok	rm -rf rp && cargo new -q rp && cd rp && sed -i 's/Hello, world!/rs-ok/' src/main.rs && cargo run -q
+# --- modern CLI tools (Rust/Go)
+ripgrep	smoke	passwd	rg -l root /etc/passwd
+fd	smoke	passwd	fd -a passwd /etc
+bat	full	bat	bat --version
+eza	full	passwd	eza /etc | head -50
+fzf filter	full	passwd	ls /etc | fzf --filter=passw
+delta	full	delta	delta --version
+zoxide	full	zoxide	zoxide --version
+hyperfine	full	Time	hyperfine -N --runs 3 'true' 2>&1
+starship	full	starship	starship --version
+jq	smoke	3	echo '{"a":[1,2,3]}' | jq '.a|length'
+yq (Go)	full	1	echo 'a: 1' | yq '.a'
+gh (Go)	full	gh version	gh --version
+rclone (Go)	full	rclone	rclone version | head -1
+git-lfs (Go)	full	git-lfs	git lfs version
+dropbear + ssh localhost	full	ssh-ok	mkdir -p /etc/dropbear ~/.ssh; [ -f ~/.ssh/id_ed25519 ] || ssh-keygen -q -t ed25519 -N "" -f ~/.ssh/id_ed25519; cp ~/.ssh/id_ed25519.pub ~/.ssh/authorized_keys; chmod 600 ~/.ssh/authorized_keys; dropbear -R -p 2226 -P /root/t/db.pid; sleep 3; ssh -p 2226 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes root@127.0.0.1 "echo ssh-ok"; kill $(cat /root/t/db.pid)
