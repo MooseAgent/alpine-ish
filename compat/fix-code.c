@@ -1,28 +1,44 @@
-/* fix-code: rewrite, on disk, i386 instructions that iSH executes wrongly
- * without raising any error.
+/* fix-code: rewrite, in installed files, the i386 instructions that iSH
+ * executes wrongly without raising any error (docs/ish-bugs.md).
  *
  *   fix-code [-n] [-v] [-r] [--since FILE] PATH...   fix files, or the
  *            files in directories (-r: and below); -n: report only
- *   fix-code --list FILE                             instruction starts,
- *            one virtual address per line (to check the decoder)
+ *   fix-code --list FILE     instruction starts of a full linear sweep,
+ *                            one address per line (to check x86len.h)
+ *   fix-code --sites FILE    the sites found, one per line
  *
- * The ish-compat apk trigger runs it on every directory a package
- * changed, so binaries stay Alpine's own and are fixed again after each
- * upgrade, like musl's libc. --since skips files whose status did not
- * change after FILE was last modified, and touches FILE when done.
+ * Run by the ish-compat apk trigger on every directory a package
+ * changed. --since skips files whose status did not change after FILE
+ * was last modified, and touches FILE when done.
  *
- * Executable sections are decoded linearly (x86len.h), the way objdump
- * does. A site is rewritten only after the decoder has been in step for
- * a run of valid instructions, and only into an instruction of the same
- * length with the result the original has on a real CPU.
+ * Cost model (iSH runs this code emulated, so every byte decoded counts):
+ *  - Only byte pairs 0F 12, 0F 16, 0F C2, 0F C6 can start a wrong
+ *    instruction. One pass finds them; only the functions that contain
+ *    one are decoded, from the function start (from .eh_frame_hdr and
+ *    the symbol tables), which gives the same boundaries as a sweep of
+ *    the whole section.
+ *  - Files are changed in place: a fix of the same length is a 5-byte
+ *    write, other fixes add a segment of stubs at the end of the file.
+ *    The whole file is written again only when a running process has
+ *    it mapped (its pages would see jumps to a segment it lacks).
+ *  - Every fix gives the result the original gives on a real CPU, so a
+ *    file stays correct on any x86, and any subset of the writes (an
+ *    interrupted run) is still a correct file.
  *
- * Fixed:
- *   shufpd $imm,%xmmN,%xmmN with imm&3 == 1 (swap the halves): iSH writes
- *   the low half before reading it, so both halves end up equal. GCC 15's
- *   own code has it (varargs, wide integers). Rewritten as pshufd $0x4e.
- * Counted with -v, not fixed yet (no same-length equivalent): the register
- * forms of movlhps/movhlps, shufps lane orders iSH gets wrong, cmpps,
- * cmppd. See docs/ish-bugs.md.
+ * Fixes:
+ *  shufpd $1,x,x (same register)  -> pshufd $0x4e,x,x (same length)
+ *  movlhps s,d                    -> unpcklpd s,d, or pshufd $0x44,d,d
+ *  movhlps s,d                    -> unpckhpd s,d; pshufd $0x4e,d,d,
+ *                                    or pshufd $0xee,d,d
+ *  shufps (masks iSH gets wrong)  -> pshufd on d, then a shufps whose
+ *                                    first two lanes stay in place
+ *  cmppd, cmpps                   -> cmpsd/cmpss per lane, through 48 or
+ *                                    64 bytes of stack below %esp
+ * A fix longer than the original goes in a stub: the site becomes
+ * "jmp stub", and the stub ends with a jump back. A site shorter than 5
+ * bytes takes the next instructions into the stub with it, but only
+ * straight-line instructions that no branch, jump table or return can
+ * enter (a superset of all such targets is collected first).
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -34,109 +50,747 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 #include "x86len.h"
 
-enum { F_SHUFPD, U_MOVLHPS, U_MOVHLPS, U_SHUFPS, U_CMPPS, U_CMPPD, NKIND };
+enum { K_SHUFPD, K_MOVLHPS, K_MOVHLPS, K_SHUFPS, K_CMPPS, K_CMPPD, NKIND };
 static const char *kind_name[NKIND] = { "shufpd", "movlhps", "movhlps", "shufps", "cmpps", "cmppd" };
-static int dry, verbose, recursive;
+static int dry, verbose, recursive, mode_sites;
 static struct timespec since;
 static int have_since;
-static unsigned long total[NKIND], files_fixed;
+static unsigned long total_found[NKIND], total_fixed[NKIND], files_changed, files_copied;
+static char **in_use;          /* paths some process has mapped */
+static size_t n_in_use;
 
-/* 1 if the instruction at p is one iSH gets wrong; *fix gets the
- * replacement when one exists */
-static int classify(const unsigned char *p, const struct x86_insn *d, unsigned char *fix)
+/* ---------- small growable arrays ---------- */
+#define VEC(T) struct { T *v; size_t n, cap; }
+#define PUSH(a, x) do { if ((a).n == (a).cap) { (a).cap = (a).cap ? 2 * (a).cap : 64; \
+	(a).v = realloc((a).v, (a).cap * sizeof *(a).v); if (!(a).v) abort(); } (a).v[(a).n++] = (x); } while (0)
+typedef VEC(unsigned) uvec;
+static int cmp_u32(const void *a, const void *b)
 {
-	if (d->map != 1 || !d->modrm_at) return -1;
-	unsigned m = p[d->modrm_at], reg = (m >> 3) & 7, rm = m & 7, isreg = (m >> 6) == 3;
-	unsigned imm = d->imm_at ? p[d->imm_at] : 0;
-	switch (d->op) {
-	case 0xc6:
-		if (d->opsz16) {
-			if (!(isreg && reg == rm && (imm & 3) == 1)) return -1;
-			if (d->npfx != 1 || d->len != 5) return -1;
-			memcpy(fix, (const unsigned char[]){ 0x66, 0x0f, 0x70, m, 0x4e }, 5);
-			return F_SHUFPD;
-		} else {
-			unsigned s0 = imm & 3, s1 = (imm >> 2) & 3, s2 = (imm >> 4) & 3, s3 = imm >> 6;
-			/* iSH: d0 = d[s0]; d1 = d[s1]; d2 = src[s2]; d3 = src[s3], in place */
-			int lane0 = s0 != 0, lane1 = s1 != 1;
-			if (s1 == 0 && lane0) return U_SHUFPS;
-			if (isreg && reg == rm && (((s2 == 0 || s3 == 0) && lane0) || ((s2 == 1 || s3 == 1) && lane1)))
-				return U_SHUFPS;
-			return -1;
-		}
-	case 0x16: return isreg && !d->opsz16 && d->npfx == 0 ? U_MOVLHPS : -1;
-	case 0x12: return isreg && !d->opsz16 && d->npfx == 0 ? U_MOVHLPS : -1;
-	case 0xc2:
-		if (d->npfx == 0) return U_CMPPS;
-		if (d->opsz16 && d->npfx == 1) return U_CMPPD;
-		return -1;
-	}
-	return -1;
+	unsigned x = *(const unsigned *)a, y = *(const unsigned *)b;
+	return x < y ? -1 : x > y;
 }
 
-/* decode [p, p+n) at address va; returns the number of sites fixed */
-static unsigned long sweep(unsigned char *p, size_t n, unsigned long va, unsigned long *count, int list)
+/* ---------- the file ---------- */
+struct img {
+	unsigned char *m;           /* private, writable copy of the file */
+	size_t size;
+	const Elf32_Ehdr *eh;
+	Elf32_Phdr *ph;
+	const Elf32_Shdr *sh;
+	unsigned got;               /* .got.plt (or .got) address: base of @GOTOFF */
+	int has_stubs;              /* already has our stub segment */
+};
+struct sect { unsigned va, off, size; };
+
+static long va2off(const struct img *f, unsigned va)
 {
-	struct x86_insn d;
-	unsigned char fix[15];
-	unsigned long fixed = 0;
-	unsigned run = 0;
-	for (size_t i = 0; i < n;) {
-		unsigned len = x86_insn(p + i, n - i, &d);
-		if (!len) { /* not an instruction: step one byte, like objdump */
-			if (list) printf("%lx\n", va + i);
-			i++, run = 0;
-			continue;
-		}
-		if (list) printf("%lx\n", va + i);
-		int k = run >= 8 ? classify(p + i, &d, fix) : -1;
-		if (k >= 0) {
-			count[k]++;
-			if (k == F_SHUFPD) {
-				if (!dry) memcpy(p + i, fix, len);
-				fixed++;
-			}
-		}
-		run++;
-		i += len;
+	for (unsigned i = 0; i < f->eh->e_phnum; i++) {
+		const Elf32_Phdr *p = &f->ph[i];
+		if (p->p_type == PT_LOAD && va >= p->p_vaddr && va - p->p_vaddr < p->p_filesz)
+			return p->p_offset + (va - p->p_vaddr);
 	}
-	return fixed;
+	return -1;
 }
 
 static int elf_ok(const unsigned char *m, size_t size)
 {
 	const Elf32_Ehdr *e = (const void *)m;
-	return size >= sizeof *e && !memcmp(e->e_ident, ELFMAG, SELFMAG) && e->e_ident[EI_CLASS] == ELFCLASS32
-	    && e->e_ident[EI_DATA] == ELFDATA2LSB && e->e_machine == EM_386
-	    && (e->e_type == ET_EXEC || e->e_type == ET_DYN);
+	if (size < sizeof *e || memcmp(e->e_ident, ELFMAG, SELFMAG) || e->e_ident[EI_CLASS] != ELFCLASS32
+	    || e->e_ident[EI_DATA] != ELFDATA2LSB || e->e_machine != EM_386
+	    || (e->e_type != ET_EXEC && e->e_type != ET_DYN))
+		return 0;
+	if (e->e_phentsize != sizeof(Elf32_Phdr) || e->e_phoff + (size_t)e->e_phnum * sizeof(Elf32_Phdr) > size)
+		return 0;
+	return 1;
 }
 
-/* sweep every executable section; 0 when nothing would change */
-static unsigned long scan(unsigned char *m, size_t size, unsigned long *count, int list)
+#define STUB_MAGIC "ISHFIX1"
+
+static void img_init(struct img *f, unsigned char *m, size_t size)
 {
-	const Elf32_Ehdr *e = (const void *)m;
-	unsigned long fixed = 0;
-	int any = 0;
-	if (e->e_shoff && e->e_shentsize == sizeof(Elf32_Shdr) && e->e_shoff + (size_t)e->e_shnum * sizeof(Elf32_Shdr) <= size) {
-		const Elf32_Shdr *s = (const void *)(m + e->e_shoff);
-		for (unsigned i = 0; i < e->e_shnum; i++) {
-			if (s[i].sh_type != SHT_PROGBITS || !(s[i].sh_flags & SHF_EXECINSTR)) continue;
-			if (s[i].sh_offset + (size_t)s[i].sh_size > size) continue;
-			fixed += sweep(m + s[i].sh_offset, s[i].sh_size, s[i].sh_addr, count, list);
-			any = 1;
+	memset(f, 0, sizeof *f);
+	f->m = m, f->size = size;
+	f->eh = (const void *)m;
+	f->ph = (void *)(m + f->eh->e_phoff);
+	if (f->eh->e_shoff && f->eh->e_shentsize == sizeof(Elf32_Shdr)
+	    && f->eh->e_shoff + (size_t)f->eh->e_shnum * sizeof(Elf32_Shdr) <= size)
+		f->sh = (const void *)(m + f->eh->e_shoff);
+	if (f->sh && f->eh->e_shstrndx < f->eh->e_shnum) {
+		const Elf32_Shdr *ss = &f->sh[f->eh->e_shstrndx];
+		for (unsigned i = 0; i < f->eh->e_shnum; i++) {
+			if (f->sh[i].sh_name >= ss->sh_size || ss->sh_offset + ss->sh_size > size) continue;
+			const char *n = (const char *)m + ss->sh_offset + f->sh[i].sh_name;
+			if (!strcmp(n, ".got.plt") || (!f->got && !strcmp(n, ".got"))) f->got = f->sh[i].sh_addr;
 		}
 	}
-	if (!any && e->e_phoff && e->e_phentsize == sizeof(Elf32_Phdr) && e->e_phoff + (size_t)e->e_phnum * sizeof(Elf32_Phdr) <= size) {
-		const Elf32_Phdr *ph = (const void *)(m + e->e_phoff);
-		for (unsigned i = 0; i < e->e_phnum; i++)
-			if (ph[i].p_type == PT_LOAD && (ph[i].p_flags & PF_X) && ph[i].p_offset + (size_t)ph[i].p_filesz <= size)
-				fixed += sweep(m + ph[i].p_offset, ph[i].p_filesz, ph[i].p_vaddr, count, list);
+	for (unsigned i = 0; i < f->eh->e_phnum; i++)
+		if (f->ph[i].p_type == PT_LOAD && f->ph[i].p_offset + 8 <= size && f->ph[i].p_filesz >= 8
+		    && !memcmp(m + f->ph[i].p_offset, STUB_MAGIC, 8))
+			f->has_stubs = 1;
+}
+
+/* executable code to look at: SHF_EXECINSTR sections, else PF_X segments
+ * (never our own stub segment) */
+static size_t code_ranges(const struct img *f, struct sect *out, size_t max)
+{
+	size_t n = 0;
+	if (f->sh)
+		for (unsigned i = 0; i < f->eh->e_shnum && n < max; i++) {
+			const Elf32_Shdr *s = &f->sh[i];
+			if (s->sh_type == SHT_PROGBITS && (s->sh_flags & SHF_EXECINSTR) && s->sh_size
+			    && s->sh_offset + (size_t)s->sh_size <= f->size)
+				out[n++] = (struct sect){ s->sh_addr, s->sh_offset, s->sh_size };
+		}
+	if (!n)
+		for (unsigned i = 0; i < f->eh->e_phnum && n < max; i++) {
+			const Elf32_Phdr *p = &f->ph[i];
+			if (p->p_type == PT_LOAD && (p->p_flags & PF_X) && p->p_offset + (size_t)p->p_filesz <= f->size
+			    && !(p->p_filesz >= 8 && !memcmp(f->m + p->p_offset, STUB_MAGIC, 8)))
+				out[n++] = (struct sect){ p->p_vaddr, p->p_offset, p->p_filesz };
+		}
+	return n;
+}
+
+/* ---------- function starts (decoding anchors) ---------- */
+static long read_enc(const unsigned char *p, const unsigned char *end, int enc, unsigned pc, unsigned base, unsigned *out)
+{
+	long v;
+	switch (enc & 0x0f) {
+	case 0x03: case 0x0b: if (p + 4 > end) return -1; memcpy(out, p, 4); v = 4; break; /* udata4, sdata4 */
+	case 0x02: case 0x0a: if (p + 2 > end) return -1; *out = enc & 8 ? (unsigned)(int16_t)(p[0] | p[1] << 8) : (unsigned)(p[0] | p[1] << 8); v = 2; break;
+	default: return -1;
 	}
-	return fixed;
+	switch (enc & 0x70) {
+	case 0x00: break;
+	case 0x10: *out += pc; break;    /* pcrel */
+	case 0x30: *out += base; break;  /* datarel */
+	default: return -1;
+	}
+	return v;
+}
+
+static void add_anchors(const struct img *f, uvec *a)
+{
+	/* .eh_frame_hdr's sorted table: one entry per FDE (function) */
+	for (unsigned i = 0; i < f->eh->e_phnum; i++) {
+		if (f->ph[i].p_type != PT_GNU_EH_FRAME) continue;
+		long off = va2off(f, f->ph[i].p_vaddr);
+		if (off < 0 || off + 12 > (long)f->size) break;
+		const unsigned char *h = f->m + off, *end = f->m + f->size, *p = h + 4;
+		unsigned hva = f->ph[i].p_vaddr, x, count;
+		if (h[0] != 1 || h[3] == 0xff || h[2] == 0xff) break;
+		long k = read_enc(p, end, h[1], hva + 4, hva, &x);
+		if (k < 0) break;
+		p += k;
+		if ((k = read_enc(p, end, h[2], hva + (p - h), hva, &count)) < 0) break;
+		p += k;
+		for (unsigned j = 0; j < count; j++) {
+			unsigned loc, fde;
+			if ((k = read_enc(p, end, h[3], hva + (p - h), hva, &loc)) < 0) break;
+			p += k;
+			if ((k = read_enc(p, end, h[3], hva + (p - h), hva, &fde)) < 0) break;
+			p += k;
+			PUSH(*a, loc);
+		}
+		break;
+	}
+	/* function symbols (hand-written assembly often has no CFI) */
+	if (f->sh)
+		for (unsigned i = 0; i < f->eh->e_shnum; i++) {
+			const Elf32_Shdr *s = &f->sh[i];
+			if ((s->sh_type != SHT_SYMTAB && s->sh_type != SHT_DYNSYM) || s->sh_entsize != sizeof(Elf32_Sym)
+			    || s->sh_offset + (size_t)s->sh_size > f->size)
+				continue;
+			const Elf32_Sym *sym = (const void *)(f->m + s->sh_offset);
+			for (unsigned j = 0; j < s->sh_size / sizeof *sym; j++)
+				if (ELF32_ST_TYPE(sym[j].st_info) == STT_FUNC && sym[j].st_shndx != SHN_UNDEF && sym[j].st_value)
+					PUSH(*a, sym[j].st_value);
+		}
+}
+
+/* ---------- instruction classes ---------- */
+static int is_branch(const unsigned char *p, const struct x86_insn *d)
+{
+	unsigned o = d->op;
+	if (d->map == 0)
+		return o == 0xe8 || o == 0xe9 || o == 0xeb || (o >= 0x70 && o <= 0x7f) || (o >= 0xe0 && o <= 0xe3)
+		    || o == 0xc2 || o == 0xc3 || o == 0xca || o == 0xcb || o == 0xcc || o == 0xcd || o == 0xce
+		    || o == 0xcf || o == 0x9a || o == 0xea || o == 0xf4
+		    || (o == 0xff && ((p[d->modrm_at] >> 3) & 7) >= 2 && ((p[d->modrm_at] >> 3) & 7) <= 5);
+	if (d->map == 1)
+		return (o >= 0x80 && o <= 0x8f) || o == 0x05 || o == 0x34 || o == 0x35 || o == 0x0b || o == 0xb9 || o == 0xff;
+	return 0;
+}
+static int is_indirect_jmp(const unsigned char *p, const struct x86_insn *d)
+{
+	return d->map == 0 && d->op == 0xff && ((p[d->modrm_at] >> 3) & 7) == 4;
+}
+
+/* the wrong forms; -1 for anything else */
+static int classify(const unsigned char *p, const struct x86_insn *d)
+{
+	if (d->map != 1 || !d->modrm_at) return -1;
+	/* only a plain 66 prefix, or none: other prefixes are not expected
+	 * on these and are left alone */
+	if (d->npfx > 1 || (d->npfx == 1 && !d->opsz16)) return -1;
+	unsigned m = p[d->modrm_at], reg = (m >> 3) & 7, rm = m & 7, isreg = (m >> 6) == 3;
+	unsigned imm = d->imm_at ? p[d->imm_at] : 0;
+	switch (d->op) {
+	case 0xc6:
+		if (d->opsz16) return isreg && reg == rm && (imm & 3) == 1 ? K_SHUFPD : -1;
+		{
+			unsigned s0 = imm & 3, s1 = (imm >> 2) & 3, s2 = (imm >> 4) & 3, s3 = imm >> 6;
+			/* iSH: d0 = d[s0]; d1 = d[s1]; d2 = src[s2]; d3 = src[s3], in place */
+			int lane0 = s0 != 0, lane1 = s1 != 1;
+			if (s1 == 0 && lane0) return K_SHUFPS;
+			if (isreg && reg == rm && (((s2 == 0 || s3 == 0) && lane0) || ((s2 == 1 || s3 == 1) && lane1)))
+				return K_SHUFPS;
+			return -1;
+		}
+	case 0x16: return isreg && !d->opsz16 ? K_MOVLHPS : -1;
+	case 0x12: return isreg && !d->opsz16 ? K_MOVHLPS : -1;
+	case 0xc2: return imm < 8 ? (d->opsz16 ? K_CMPPD : K_CMPPS) : -1;
+	}
+	return -1;
+}
+
+/* ---------- stub code ---------- */
+struct buf { unsigned char *v; size_t n, cap; };
+static void emit(struct buf *b, const void *x, size_t n)
+{
+	if (b->n + n > b->cap) {
+		b->cap = (b->n + n) * 2 + 256;
+		b->v = realloc(b->v, b->cap);
+		if (!b->v) abort();
+	}
+	memcpy(b->v + b->n, x, n);
+	b->n += n;
+}
+#define E(...) emit(b, (const unsigned char[]){ __VA_ARGS__ }, sizeof((const unsigned char[]){ __VA_ARGS__ }))
+
+/* the memory operand of insn (ModRM at p[d->modrm_at]) with reg field r,
+ * its base %esp moved by delta: [modrm][sib][disp] */
+static int emit_mem(struct buf *b, const unsigned char *p, const struct x86_insn *d, unsigned r, int delta)
+{
+	const unsigned char *q = p + d->modrm_at;
+	unsigned m = q[0], mod = m >> 6, rm = m & 7;
+	if (mod == 3) return -1;
+	int has_sib = rm == 4, esp = has_sib && (q[1] & 7) == 4 && !(mod == 0 && (q[1] & 7) == 5);
+	int32_t disp = 0;
+	unsigned dl = 0;
+	const unsigned char *dp = q + 1 + has_sib;
+	if (mod == 1) dl = 1, disp = (int8_t)dp[0];
+	else if (mod == 2 || (mod == 0 && rm == 5) || (mod == 0 && has_sib && (q[1] & 7) == 5)) dl = 4, memcpy(&disp, dp, 4);
+	if (!esp || !delta) { /* verbatim, new reg field */
+		unsigned char c = (m & 0xc7) | r << 3;
+		emit(b, &c, 1);
+		emit(b, q + 1, has_sib + dl);
+		return 0;
+	}
+	disp += delta;
+	if (disp >= -128 && disp <= 127) {
+		E(0x40 | r << 3 | 4, q[1], (unsigned char)disp);
+	} else {
+		E(0x80 | r << 3 | 4, q[1]);
+		emit(b, &disp, 4);
+	}
+	return 0;
+}
+
+/* copy of the source operand into xmm x: movups mem/movaps reg */
+static void load_src(struct buf *b, const unsigned char *p, const struct x86_insn *d, unsigned x, int delta)
+{
+	unsigned m = p[d->modrm_at];
+	if ((m >> 6) == 3) E(0x0f, 0x28, 0xc0 | x << 3 | (m & 7));
+	else { E(0x0f, 0x10); emit_mem(b, p, d, x, delta); }
+}
+
+/* the correct code for one wrong instruction; -1 if not possible */
+static int emit_fix(struct buf *b, const unsigned char *p, const struct x86_insn *d, int kind)
+{
+	unsigned m = p[d->modrm_at], dr = (m >> 3) & 7, sr = m & 7, isreg = (m >> 6) == 3;
+	unsigned imm = d->imm_at ? p[d->imm_at] : 0;
+	unsigned x = 0;      /* scratch: not d, not a register source */
+	while (x == dr || (isreg && x == sr)) x++;
+	switch (kind) {
+	case K_SHUFPD:
+		E(0x66, 0x0f, 0x70, m, 0x4e);
+		return 0;
+	case K_MOVLHPS:
+		if (sr == dr) E(0x66, 0x0f, 0x70, m, 0x44);
+		else E(0x66, 0x0f, 0x14, m);                       /* unpcklpd */
+		return 0;
+	case K_MOVHLPS:
+		if (sr == dr) E(0x66, 0x0f, 0x70, m, 0xee);
+		else { E(0x66, 0x0f, 0x15, m); E(0x66, 0x0f, 0x70, 0xc0 | dr << 3 | dr, 0x4e); } /* unpckhpd; swap */
+		return 0;
+	case K_SHUFPS: {
+		unsigned s0 = imm & 3, s1 = (imm >> 2) & 3, s2 = (imm >> 4) & 3, s3 = imm >> 6;
+		if (isreg && sr == dr) { E(0x66, 0x0f, 0x70, m, imm); return 0; }
+		E(0x66, 0x0f, 0x70, 0xc0 | dr << 3 | dr, s0 | s1 << 2 | 2 << 4 | 3 << 6);
+		E(0x0f, 0xc6);
+		if (isreg) E(m);
+		else emit_mem(b, p, d, dr, 0);
+		E(0 | 1 << 2 | s2 << 4 | s3 << 6);
+		return 0;
+	}
+	case K_CMPPD:
+		E(0x8d, 0x64, 0x24, 0xd0);                         /* lea -48(%esp),%esp */
+		E(0x0f, 0x11, 0x04 | x << 3, 0x24);                /* movups x,(%esp) */
+		E(0x0f, 0x11, 0x44 | dr << 3, 0x24, 16);           /* movups d,16(%esp) */
+		load_src(b, p, d, x, 48);
+		E(0x0f, 0x11, 0x44 | x << 3, 0x24, 32);            /* movups x,32(%esp) */
+		E(0xf2, 0x0f, 0xc2, 0x44 | dr << 3, 0x24, 32, imm);/* cmpsd 32(%esp),d */
+		E(0xf2, 0x0f, 0x10, 0x44 | x << 3, 0x24, 24);      /* movsd 24(%esp),x */
+		E(0xf2, 0x0f, 0xc2, 0x44 | x << 3, 0x24, 40, imm); /* cmpsd 40(%esp),x */
+		E(0x66, 0x0f, 0x14, 0xc0 | dr << 3 | x);           /* unpcklpd x,d */
+		E(0x0f, 0x10, 0x04 | x << 3, 0x24);                /* movups (%esp),x */
+		E(0x8d, 0x64, 0x24, 0x30);                         /* lea 48(%esp),%esp */
+		return 0;
+	case K_CMPPS:
+		E(0x8d, 0x64, 0x24, 0xc0);                         /* lea -64(%esp),%esp */
+		E(0x0f, 0x11, 0x04 | x << 3, 0x24);
+		E(0x0f, 0x11, 0x44 | dr << 3, 0x24, 16);
+		load_src(b, p, d, x, 64);
+		E(0x0f, 0x11, 0x44 | x << 3, 0x24, 32);
+		for (unsigned i = 0; i < 4; i++) {
+			E(0xf3, 0x0f, 0x10, 0x44 | x << 3, 0x24, 16 + 4 * i);       /* movss d[i],x */
+			E(0xf3, 0x0f, 0xc2, 0x44 | x << 3, 0x24, 32 + 4 * i, imm);  /* cmpss s[i],x */
+			E(0xf3, 0x0f, 0x11, 0x44 | x << 3, 0x24, 48 + 4 * i);       /* movss x,r[i] */
+		}
+		E(0x0f, 0x10, 0x44 | dr << 3, 0x24, 48);           /* movups r,d */
+		E(0x0f, 0x10, 0x04 | x << 3, 0x24);
+		E(0x8d, 0x64, 0x24, 0x40);                         /* lea 64(%esp),%esp */
+		return 0;
+	}
+	return -1;
+}
+
+/* first byte b in [p, end), or end. "repne scasb" runs as one native loop
+ * in iSH's JIT, about twice as fast as a word-at-a-time C loop there */
+static const unsigned char *find_byte(const unsigned char *p, const unsigned char *end, unsigned char b)
+{
+	if (p >= end) return end;
+	size_t n = end - p;
+	const unsigned char *d = p;
+	__asm__("repne scasb" : "+D"(d), "+c"(n) : "a"(b) : "cc", "memory");
+	return d[-1] == b ? d - 1 : end;
+}
+
+/* ---------- per file analysis ---------- */
+struct insn { unsigned va, off; unsigned char len, kind, flags; };
+#define F_BRANCH 1
+#define F_INDIRECT 2
+struct site {              /* one patch: [va, va+len) becomes jmp stub, or same-length bytes */
+	unsigned va, off, len;
+	unsigned first, n;     /* instructions covered, in the region's list */
+	int inplace;           /* same-length rewrite */
+	unsigned region;
+};
+struct region { unsigned start, end; int indirect; VEC(struct insn) ins; };
+
+struct plan {
+	VEC(struct region) reg;
+	VEC(struct site) sites;
+	unsigned long found[NKIND], fixed[NKIND];
+};
+
+static unsigned next_anchor(const unsigned *a, size_t n, unsigned va, unsigned *start)
+{
+	/* greatest anchor <= va into *start, next one returned */
+	size_t lo = 0, hi = n;
+	while (lo < hi) { size_t mid = (lo + hi) / 2; if (a[mid] <= va) lo = mid + 1; else hi = mid; }
+	*start = lo ? a[lo - 1] : 0;
+	return lo < n ? a[lo] : ~0u;
+}
+
+static void decode_region(const struct img *f, const struct sect *s, struct region *r, struct plan *pl)
+{
+	struct x86_insn d;
+	unsigned va = r->start;
+	while (va < r->end && va < s->va + s->size) {
+		unsigned off = s->off + (va - s->va);
+		const unsigned char *p = f->m + off;
+		unsigned len = x86_insn(p, s->va + s->size - va, &d);
+		if (!len) { va++; continue; }
+		struct insn in = { va, off, len, 0xff, 0 };
+		if (is_branch(p, &d)) in.flags |= F_BRANCH;
+		if (is_indirect_jmp(p, &d)) in.flags |= F_INDIRECT, r->indirect = 1;
+		int k = classify(p, &d);
+		if (k >= 0) in.kind = k, pl->found[k]++;
+		PUSH(r->ins, in);
+		va += len;
+	}
+}
+
+/* sorted, unique potential targets inside the planned ranges */
+static int range_hit(const struct plan *pl, unsigned t)
+{
+	size_t lo = 0, hi = pl->sites.n;
+	while (lo < hi) {
+		size_t mid = (lo + hi) / 2;
+		const struct site *s = &pl->sites.v[mid];
+		if (t <= s->va) hi = mid;
+		else if (t >= s->va + s->len) lo = mid + 1;
+		else return 1;   /* strictly inside */
+	}
+	return 0;
+}
+
+/* inside some decoded region (regions are in address order) */
+static int in_region(const struct plan *pl, unsigned va)
+{
+	size_t lo = 0, hi = pl->reg.n;
+	while (lo < hi) {
+		size_t mid = (lo + hi) / 2;
+		if (va < pl->reg.v[mid].start) hi = mid;
+		else if (va >= pl->reg.v[mid].end) lo = mid + 1;
+		else return 1;
+	}
+	return 0;
+}
+
+static int cmp_site(const void *a, const void *b)
+{
+	const struct site *x = a, *y = b;
+	return x->va < y->va ? -1 : x->va > y->va;
+}
+
+/* drop stub sites some branch, jump table or address in data may enter */
+static void prune_targets(const struct img *f, const struct sect *secs, size_t nsec, struct plan *pl)
+{
+	uvec bad = {0};
+	int any = 0;
+	for (size_t i = 0; i < pl->sites.n; i++) any |= !pl->sites.v[i].inplace;
+	if (!any) return;
+	qsort(pl->sites.v, pl->sites.n, sizeof *pl->sites.v, cmp_site);
+	/* near jumps from anywhere (GCC's .cold parts jump back into the
+	 * middle of their function): every E9 and 0F 8x byte pattern taken
+	 * as a jump; calls only reach function starts and the instruction
+	 * after a call, never the inside of a stolen range */
+	unsigned lo_va = pl->sites.v[0].va, hi_va = 0;
+	for (size_t i = 0; i < pl->sites.n; i++)
+		if (pl->sites.v[i].va + pl->sites.v[i].len > hi_va) hi_va = pl->sites.v[i].va + pl->sites.v[i].len;
+	for (size_t i = 0; i < nsec; i++) {
+		const unsigned char *p = f->m + secs[i].off, *end = p + secs[i].size, *q;
+		int32_t rel;
+		for (q = p; (q = find_byte(q, end, 0xe9)) + 5 <= end; q++) {
+			memcpy(&rel, q + 1, 4);
+			unsigned t = secs[i].va + (unsigned)(q - p) + 5 + rel;
+			if (t > lo_va && t < hi_va && range_hit(pl, t)) PUSH(bad, t);
+		}
+		for (q = p; (q = find_byte(q, end, 0x0f)) + 6 <= end; q++) {
+			if ((q[1] & 0xf0) != 0x80) continue;
+			memcpy(&rel, q + 2, 4);
+			unsigned t = secs[i].va + (unsigned)(q - p) + 6 + rel;
+			if (t > lo_va && t < hi_va && range_hit(pl, t)) PUSH(bad, t);
+		}
+	}
+	/* short jumps reach 128 bytes: look near each stub site, outside the
+	 * decoded code (inside it, the decoded branches below are exact) */
+	for (size_t i = 0; i < pl->sites.n; i++) {
+		const struct site *st = &pl->sites.v[i];
+		if (st->inplace) continue;
+		for (size_t k = 0; k < nsec; k++) {
+			const struct sect *sc = &secs[k];
+			if (st->va < sc->va || st->va >= sc->va + sc->size) continue;
+			unsigned a = st->va > sc->va + 130 ? st->va - 130 : sc->va;
+			unsigned z = st->va + st->len + 128 < sc->va + sc->size ? st->va + st->len + 128 : sc->va + sc->size - 1;
+			for (unsigned v = a; v < z; v++) {
+				const unsigned char *q = f->m + sc->off + (v - sc->va);
+				unsigned b = q[0];
+				if (!(b == 0xeb || (b >= 0x70 && b <= 0x7f) || (b >= 0xe0 && b <= 0xe3)) || in_region(pl, v)) continue;
+				unsigned t = v + 2 + (int8_t)q[1];
+				if (range_hit(pl, t)) PUSH(bad, t);
+			}
+		}
+	}
+	/* branches of the decoded code */
+	for (size_t r = 0; r < pl->reg.n; r++)
+		for (size_t k = 0; k < pl->reg.v[r].ins.n; k++) {
+			const struct insn *in = &pl->reg.v[r].ins.v[k];
+			const unsigned char *p = f->m + in->off;
+			unsigned b = p[0], t;
+			int32_t rel;
+			if (!(in->flags & F_BRANCH)) continue;
+			if (b == 0xeb || (b >= 0x70 && b <= 0x7f) || (b >= 0xe0 && b <= 0xe3)) t = in->va + 2 + (int8_t)p[1];
+			else if (b == 0xe8 || b == 0xe9) { memcpy(&rel, p + 1, 4); t = in->va + 5 + rel; }
+			else if (b == 0x0f && (p[1] & 0xf0) == 0x80) { memcpy(&rel, p + 2, 4); t = in->va + 6 + rel; }
+			else continue;
+			if (range_hit(pl, t)) PUSH(bad, t);
+		}
+	/* a function with an indirect jump: read its jump tables. A table is
+	 * found from the displacement of a memory operand in the function
+	 * (absolute, @GOTOFF, or relative to the table itself); its entries
+	 * are read while they point into the function. If none is found,
+	 * the targets are unknown and the function keeps no stub site. */
+	for (size_t r = 0; r < pl->reg.n; r++) {
+		const struct region *R = &pl->reg.v[r];
+		if (!R->indirect) continue;
+		int found = 0;
+		for (size_t k = 0; k < R->ins.n; k++) {
+			const struct insn *in = &R->ins.v[k];
+			struct x86_insn d;
+			const unsigned char *p = f->m + in->off;
+			if (!x86_insn(p, in->len, &d) || !d.modrm_at) continue;
+			unsigned m = p[d.modrm_at], mod = m >> 6, rm = m & 7;
+			const unsigned char *dp = p + d.modrm_at + 1 + (rm == 4 && mod != 3);
+			if (!(mod == 2 || (mod == 0 && (rm == 5 || (rm == 4 && (p[d.modrm_at + 1] & 7) == 5))))) continue;
+			unsigned disp;
+			memcpy(&disp, dp, 4);
+			unsigned bases[2] = { disp, f->got ? f->got + disp : disp };
+			for (int b = 0; b < 2; b++) {
+				long off = va2off(f, bases[b]);
+				if (off < 0) continue;
+				for (long j = 0; j < 4096 && off + 4 * (j + 1) <= (long)f->size; j++) {
+					unsigned w, t = 0;
+					memcpy(&w, f->m + off + 4 * j, 4);
+					unsigned c[3] = { w, f->got + w, bases[b] + w };
+					for (int z = 0; z < 3 && !t; z++)
+						if (c[z] >= R->start && c[z] < R->end) t = c[z];
+					if (!t) break;
+					found = 1;
+					if (range_hit(pl, t)) PUSH(bad, t);
+				}
+			}
+		}
+		if (!found) {
+			/* drop every stub site of the region */
+			for (size_t i = 0; i < pl->sites.n; i++)
+				if (pl->sites.v[i].region == r && !pl->sites.v[i].inplace) PUSH(bad, pl->sites.v[i].va + 1);
+		}
+	}
+	if (!bad.n) return;
+	qsort(bad.v, bad.n, sizeof *bad.v, cmp_u32);
+	size_t w = 0;
+	for (size_t i = 0; i < pl->sites.n; i++) {
+		struct site *s = &pl->sites.v[i];
+		size_t lo = 0, hi = bad.n;
+		while (lo < hi) { size_t mid = (lo + hi) / 2; if (bad.v[mid] <= s->va) lo = mid + 1; else hi = mid; }
+		if (!s->inplace && lo < bad.n && bad.v[lo] < s->va + s->len) continue;   /* dropped */
+		pl->sites.v[w++] = *s;
+	}
+	pl->sites.n = w;
+	free(bad.v);
+}
+
+/* whether bytes 0F xx ... at q could be a wrong instruction, if an
+ * instruction started there (a superset; decoding decides) */
+static int maybe_wrong(const unsigned char *q, const unsigned char *end)
+{
+	unsigned b = q[1];
+	if (b == 0x12 || b == 0x16) return q + 2 < end && q[2] >= 0xc0;   /* register forms only */
+	if (b != 0xc6 && b != 0xc2) return 0;
+	if (q + 3 >= end) return 0;
+	unsigned ml = x86_modrm_len(q + 2, end - q - 2, 0);
+	if (!ml || q + 2 + ml >= end) return 0;
+	unsigned m = q[2], imm = q[2 + ml];
+	if (b == 0xc2) return imm < 8;
+	int same = m >= 0xc0 && ((m >> 3) & 7) == (m & 7);
+	unsigned s0 = imm & 3, s1 = (imm >> 2) & 3, s2 = (imm >> 4) & 3, s3 = imm >> 6;
+	return (same && (imm & 3) == 1)                                    /* shufpd swap */
+	    || (s1 == 0 && s0 != 0)
+	    || (same && (((s2 == 0 || s3 == 0) && s0 != 0) || ((s2 == 1 || s3 == 1) && s1 != 1)));
+}
+
+/* the sites of one decoded region */
+static void plan_region(struct plan *pl, unsigned ri, const struct region *r)
+{
+	PUSH(pl->reg, *r);
+	const struct region *R = &pl->reg.v[ri];
+	for (size_t k = 0; k < R->ins.n; k++) {
+		const struct insn *in = &R->ins.v[k];
+		if (in->kind == 0xff) continue;
+		if (in->kind == K_SHUFPD) {
+			struct site st = { in->va, in->off, in->len, (unsigned)k, 1, 1, ri };
+			PUSH(pl->sites, st);
+			continue;
+		}
+		/* take following straight-line instructions up to 5 bytes */
+		unsigned len = in->len, n = 1;
+		while (len < 5 && k + n < R->ins.n && !(R->ins.v[k + n].flags & F_BRANCH)
+		       && R->ins.v[k + n].va == in->va + len)
+			len += R->ins.v[k + n].len, n++;
+		if (len < 5) continue;
+		struct site st = { in->va, in->off, len, (unsigned)k, n, 0, ri };
+		PUSH(pl->sites, st);
+		k += n - 1;
+	}
+}
+
+static void plan_file(const struct img *f, struct plan *pl)
+{
+	struct sect secs[64];
+	size_t nsec = code_ranges(f, secs, 64);
+	uvec anc = {0};
+	add_anchors(f, &anc);
+	for (size_t i = 0; i < nsec; i++) PUSH(anc, secs[i].va);
+	qsort(anc.v, anc.n, sizeof *anc.v, cmp_u32);
+
+	for (size_t i = 0; i < nsec; i++) {
+		const struct sect *s = &secs[i];
+		const unsigned char *p = f->m + s->off;
+		unsigned last_end = 0;
+		/* one pass over the bytes 0F */
+		const unsigned char *end = p + s->size;
+		for (const unsigned char *q = p; (q = find_byte(q, end, 0x0f)) < end; q++) {
+			if (q + 1 >= end || !maybe_wrong(q, end)) continue;
+				unsigned va = s->va + (q - p), start;
+				if (va < last_end) continue;   /* region already decoded */
+				unsigned rend = next_anchor(anc.v, anc.n, va, &start);
+				if (start < s->va) start = s->va;
+				if (rend > s->va + s->size) rend = s->va + s->size;
+				struct region r = { start, rend, 0, {0} };
+				decode_region(f, s, &r, pl);
+				last_end = rend;
+				plan_region(pl, pl->reg.n, &r);
+		}
+	}
+	prune_targets(f, secs, nsec, pl);
+	for (size_t i = 0; i < pl->sites.n; i++) {
+		const struct site *s = &pl->sites.v[i];
+		const struct region *R = &pl->reg.v[s->region];
+		for (unsigned j = 0; j < s->n; j++)
+			if (R->ins.v[s->first + j].kind != 0xff) pl->fixed[R->ins.v[s->first + j].kind]++;
+	}
+	free(anc.v);
+}
+
+/* ---------- writing ---------- */
+static int pwrite_all(int fd, const void *b, size_t n, off_t off)
+{
+	while (n) {
+		/* the plain pwrite64 syscall: musl 1.2.6's pwrite tries
+		 * pwritev2 first, which iSH 1.3.2 lacks (SIGSYS) */
+		long w = syscall(181 /* pwrite64 */, fd, b, n, (long)(off & 0xffffffff), (long)((uint64_t)off >> 32));
+		if (w <= 0) return -1;
+		b = (const char *)b + w, n -= w, off += w;
+	}
+	return 0;
+}
+
+/* stub segment: placed after every other segment, page aligned in the
+ * file and in memory; uses the PT_NOTE program header (only tools read
+ * notes), which must come after the first PT_LOAD (iSH takes AT_PHDR's
+ * base from the first one) */
+static int build(const struct img *f, struct plan *pl, struct buf *stubs, struct buf *patches,
+                 Elf32_Phdr *newph, unsigned *phidx, size_t *stub_off)
+{
+	unsigned maxva = 0, first_load = ~0u, note = ~0u;
+	int any_stub = 0;
+	for (size_t i = 0; i < pl->sites.n; i++) any_stub |= !pl->sites.v[i].inplace;
+	for (unsigned i = 0; i < f->eh->e_phnum; i++) {
+		const Elf32_Phdr *p = &f->ph[i];
+		if (p->p_type == PT_LOAD) {
+			if (first_load == ~0u) first_load = i;
+			if (p->p_vaddr + p->p_memsz > maxva) maxva = p->p_vaddr + p->p_memsz;
+		}
+		if (p->p_type == PT_NOTE && note == ~0u && first_load != ~0u) note = i;
+	}
+	unsigned base = (maxva + 0xfff) & ~0xfffu;
+	*stub_off = (f->size + 0xfff) & ~(size_t)0xfff;
+	if (any_stub && (note == ~0u || f->has_stubs)) {
+		/* no slot (or stubs added before): keep same-length fixes only */
+		size_t w = 0;
+		for (size_t i = 0; i < pl->sites.n; i++)
+			if (pl->sites.v[i].inplace) pl->sites.v[w++] = pl->sites.v[i];
+			else {
+				const struct region *R = &pl->reg.v[pl->sites.v[i].region];
+				for (unsigned j = 0; j < pl->sites.v[i].n; j++)
+					if (R->ins.v[pl->sites.v[i].first + j].kind != 0xff) pl->fixed[R->ins.v[pl->sites.v[i].first + j].kind]--;
+			}
+		pl->sites.n = w;
+		any_stub = 0;
+	}
+	if (any_stub) emit(stubs, STUB_MAGIC, 8);
+	for (size_t i = 0; i < pl->sites.n; i++) {
+		const struct site *s = &pl->sites.v[i];
+		const struct region *R = &pl->reg.v[s->region];
+		struct buf one = {0};
+		if (s->inplace) {
+			struct x86_insn d;
+			const unsigned char *p = f->m + s->off;
+			x86_insn(p, s->len, &d);
+			emit_fix(&one, p, &d, R->ins.v[s->first].kind);
+		} else {
+			unsigned at = base + stubs->n;
+			for (unsigned j = 0; j < s->n; j++) {
+				const struct insn *in = &R->ins.v[s->first + j];
+				const unsigned char *p = f->m + in->off;
+				struct x86_insn d;
+				x86_insn(p, in->len, &d);
+				if (in->kind == 0xff || emit_fix(stubs, p, &d, in->kind) < 0) emit(stubs, p, in->len);
+			}
+			int32_t back = (int32_t)(s->va + s->len - (base + stubs->n + 5));
+			emit(stubs, (const unsigned char[]){ 0xe9 }, 1);
+			emit(stubs, &back, 4);
+			int32_t rel = (int32_t)(at - (s->va + 5));
+			emit(&one, (const unsigned char[]){ 0xe9 }, 1);
+			emit(&one, &rel, 4);
+			while (one.n < s->len) emit(&one, (const unsigned char[]){ 0xcc }, 1); /* never reached */
+		}
+		uint32_t hdr[2] = { s->off, (uint32_t)one.n };
+		emit(patches, hdr, sizeof hdr);
+		emit(patches, one.v, one.n);
+		free(one.v);
+	}
+	if (any_stub) {
+		*phidx = note;
+		*newph = (Elf32_Phdr){ PT_LOAD, (Elf32_Off)*stub_off, base, base, (Elf32_Word)stubs->n, (Elf32_Word)stubs->n,
+		                       PF_R | PF_X, 0x1000 };
+	}
+	return any_stub;
+}
+
+static void load_in_use(void)
+{
+	DIR *d = opendir("/proc");
+	struct dirent *e;
+	if (!d) return;
+	while ((e = readdir(d))) {
+		if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
+		char path[300], line[4200];
+		snprintf(path, sizeof path, "/proc/%s/maps", e->d_name);
+		FILE *m = fopen(path, "re");
+		if (!m) continue;
+		while (fgets(line, sizeof line, m)) {
+			char *p = strchr(line, '/');
+			if (!p) continue;
+			p[strcspn(p, "\n")] = 0;
+			char *s = strstr(p, " (deleted)");
+			if (s) *s = 0;
+			size_t i;
+			for (i = 0; i < n_in_use && strcmp(in_use[i], p); i++) ;
+			if (i == n_in_use) {
+				in_use = realloc(in_use, (n_in_use + 1) * sizeof *in_use);
+				in_use[n_in_use++] = strdup(p);
+			}
+		}
+		fclose(m);
+	}
+	closedir(d);
+}
+static int is_in_use(const char *path)
+{
+	char real[4096];
+	if (!realpath(path, real)) return 1;
+	for (size_t i = 0; i < n_in_use; i++)
+		if (!strcmp(in_use[i], real)) return 1;
+	return 0;
+}
+
+/* futimens through the 32-bit utimensat: fix-code is static, so it runs
+ * without the iSH layer, and musl's futimens uses utimensat_time64,
+ * which iSH 1.3.2 lacks (it kills the process with SIGSYS) */
+static int set_times(int fd, const struct timespec *t)
+{
+	long t32[4] = { (long)t[0].tv_sec, t[0].tv_nsec, (long)t[1].tv_sec, t[1].tv_nsec };
+	return syscall(320 /* utimensat */, fd, 0, t32, 0) ? -1 : 0;
 }
 
 static int newer(const struct stat *st)
@@ -157,40 +811,81 @@ static void fix_file(int dirfd, const char *name, const char *path)
 	unsigned char magic[4];
 	if (pread(fd, magic, 4, 0) != 4 || memcmp(magic, ELFMAG, 4)) { close(fd); return; }
 	size_t size = st.st_size;
-	/* a private copy: scanning writes the fixes into it */
 	unsigned char *m = mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
 	close(fd);
 	if (m == MAP_FAILED) return;
-	unsigned long count[NKIND] = {0}, fixed = 0;
-	if (elf_ok(m, size)) fixed = scan(m, size, count, 0);
-	if (verbose && (count[0] || count[1] || count[2] || count[3] || count[4] || count[5])) {
+	if (!elf_ok(m, size)) { munmap(m, size); return; }
+
+	struct img f;
+	struct plan pl = {0};
+	img_init(&f, m, size);
+	plan_file(&f, &pl);
+
+	struct buf stubs = {0}, patches = {0};
+	Elf32_Phdr nph;
+	unsigned phidx = 0;
+	size_t stub_off = 0;
+	int any_stub = pl.sites.n ? build(&f, &pl, &stubs, &patches, &nph, &phidx, &stub_off) : 0;
+
+	if (mode_sites) {
+		for (size_t i = 0; i < pl.sites.n; i++)
+			printf("%x %u %s\n", pl.sites.v[i].va, pl.sites.v[i].len, pl.sites.v[i].inplace ? "inplace" : "stub");
+	}
+	unsigned long found = 0, fixed = 0;
+	for (int k = 0; k < NKIND; k++) {
+		found += pl.found[k], fixed += pl.fixed[k];
+		total_found[k] += pl.found[k], total_fixed[k] += pl.fixed[k];
+	}
+	if (verbose && found) {
 		printf("%s:", path);
-		for (int k = 0; k < NKIND; k++) if (count[k]) printf(" %s %lu%s", kind_name[k], count[k], k == F_SHUFPD ? " (fixed)" : "");
-		putchar('\n');
+		for (int k = 0; k < NKIND; k++)
+			if (pl.found[k]) printf(" %s %lu/%lu", kind_name[k], pl.fixed[k], pl.found[k]);
+		printf("%s\n", any_stub ? "" : " (in place)");
 	}
-	for (int k = 0; k < NKIND; k++) total[k] += count[k];
-	if (fixed && !dry) {
-		/* write a new file next to it and rename it over the old one,
-		 * so running programs keep the old one */
+
+	if (!dry && pl.sites.n) {
+		int copy = any_stub && is_in_use(path);
+		int out = -1;
 		char tmp[64];
-		snprintf(tmp, sizeof tmp, ".%.40s.ish-fix", name);
-		int out = openat(dirfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-		size_t done = 0;
-		while (out >= 0 && done < size) {
-			ssize_t w = write(out, m + done, size - done);
-			if (w <= 0) break;
-			done += w;
-		}
-		struct timespec t[2] = { st.st_atim, st.st_mtim };
-		if (out >= 0 && done == size && !fchown(out, st.st_uid, st.st_gid) && !fchmod(out, st.st_mode & 07777)
-		    && !futimens(out, t) && !close(out) && !renameat(dirfd, tmp, dirfd, name)) {
-			files_fixed++;
+		if (copy) {
+			/* a running process has it mapped: write a new file and
+			 * rename it over the old one, which stays as it was */
+			snprintf(tmp, sizeof tmp, ".%.40s.ish-fix", name);
+			out = openat(dirfd, tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+			if (out >= 0 && pwrite_all(out, m, size, 0)) { close(out); out = -1; unlinkat(dirfd, tmp, 0); }
 		} else {
-			fprintf(stderr, "fix-code: %s: %s\n", path, strerror(errno));
-			if (out >= 0) close(out);
-			unlinkat(dirfd, tmp, 0);
+			out = openat(dirfd, name, O_WRONLY | O_CLOEXEC);
 		}
+		int ok = out >= 0;
+		/* order: stubs, then the program header, then the sites, so
+		 * every intermediate file is correct */
+		if (ok && any_stub) {
+			static const unsigned char zero[4096];
+			size_t pad = stub_off - size;
+			ok = !pwrite_all(out, zero, pad, size) && !pwrite_all(out, stubs.v, stubs.n, stub_off)
+			  && !pwrite_all(out, &nph, sizeof nph, f.eh->e_phoff + (off_t)phidx * sizeof nph);
+		}
+		for (size_t i = 0; ok && i < patches.n; ) {
+			uint32_t hdr[2];
+			memcpy(hdr, patches.v + i, sizeof hdr);
+			ok = !pwrite_all(out, patches.v + i + sizeof hdr, hdr[1], hdr[0]);
+			i += sizeof hdr + hdr[1];
+		}
+		if (ok && copy) {
+			struct timespec t[2] = { st.st_atim, st.st_mtim };
+			ok = !fchown(out, st.st_uid, st.st_gid) && !fchmod(out, st.st_mode & 07777) && !set_times(out, t)
+			  && !renameat(dirfd, tmp, dirfd, name);
+			if (!ok) unlinkat(dirfd, tmp, 0);
+		} else if (ok) {
+			struct timespec t[2] = { st.st_atim, st.st_mtim };
+			set_times(out, t);   /* keep the package's mtime */
+		}
+		if (out >= 0) close(out);
+		if (ok) files_changed++, files_copied += copy;
+		else fprintf(stderr, "fix-code: %s: %s\n", path, strerror(errno));
 	}
+	for (size_t i = 0; i < pl.reg.n; i++) free(pl.reg.v[i].ins.v);
+	free(pl.reg.v), free(pl.sites.v), free(stubs.v), free(patches.v);
 	munmap(m, size);
 }
 
@@ -211,8 +906,8 @@ static void walk(const char *path, int depth)
 	if (!d) return;
 	struct dirent *e;
 	while ((e = readdir(d))) {
-		if (e->d_name[0] == '.' && (!e->d_name[1] || (e->d_name[1] == '.' && !e->d_name[2]))) continue;
-		/* musl's libc is patch-libc's (and hidden temp files are ours) */
+		/* hidden names: ours (temporary files) and . and ..; musl's libc
+		 * belongs to patch-libc */
 		if (e->d_name[0] == '.' || !strncmp(e->d_name, "ld-musl-", 8)) continue;
 		char sub[4096];
 		if (snprintf(sub, sizeof sub, "%s/%s", strcmp(path, "/") ? path : "", e->d_name) >= (int)sizeof sub) continue;
@@ -226,25 +921,39 @@ static void walk(const char *path, int depth)
 	closedir(d);
 }
 
+/* full linear sweep of every code range, for checking the decoder */
+static int list(const char *file)
+{
+	int fd = open(file, O_RDONLY);
+	struct stat st;
+	if (fd < 0 || fstat(fd, &st)) { perror(file); return 1; }
+	unsigned char *m = mmap(0, st.st_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+	if (m == MAP_FAILED || !elf_ok(m, st.st_size)) { fprintf(stderr, "%s: not an i386 ELF file\n", file); return 1; }
+	struct img f;
+	struct sect secs[64];
+	img_init(&f, m, st.st_size);
+	size_t n = code_ranges(&f, secs, 64);
+	for (size_t i = 0; i < n; i++) {
+		struct x86_insn d;
+		for (unsigned j = 0; j < secs[i].size;) {
+			printf("%x\n", secs[i].va + j);
+			unsigned len = x86_insn(m + secs[i].off + j, secs[i].size - j, &d);
+			j += len ? len : 1;
+		}
+	}
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	const char *stamp = 0;
 	int i = 1;
-	if (argc == 3 && !strcmp(argv[1], "--list")) {
-		int fd = open(argv[2], O_RDONLY);
-		struct stat st;
-		if (fd < 0 || fstat(fd, &st)) { perror(argv[2]); return 1; }
-		unsigned char *m = mmap(0, st.st_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
-		unsigned long count[NKIND] = {0};
-		if (m == MAP_FAILED || !elf_ok(m, st.st_size)) { fprintf(stderr, "%s: not an i386 ELF file\n", argv[2]); return 1; }
-		dry = 1;
-		scan(m, st.st_size, count, 1);
-		return 0;
-	}
+	if (argc == 3 && !strcmp(argv[1], "--list")) return list(argv[2]);
 	for (; i < argc && argv[i][0] == '-'; i++) {
 		if (!strcmp(argv[i], "-n")) dry = 1;
 		else if (!strcmp(argv[i], "-v")) verbose = 1;
 		else if (!strcmp(argv[i], "-r")) recursive = 1;
+		else if (!strcmp(argv[i], "--sites")) mode_sites = dry = 1;
 		else if (!strcmp(argv[i], "--since") && i + 1 < argc) stamp = argv[++i];
 		else { fprintf(stderr, "usage: fix-code [-n] [-v] [-r] [--since FILE] PATH...\n"); return 2; }
 	}
@@ -254,16 +963,17 @@ int main(int argc, char **argv)
 		struct stat st;
 		if (!stat(stamp, &st)) { since = st.st_mtim; have_since = 1; }
 	}
+	if (!dry) load_in_use();
 	for (; i < argc; i++) walk(argv[i], 0);
 	if (stamp && !dry) {
 		int fd = open(stamp, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
 		struct timespec t[2] = { start, start };
-		if (fd >= 0) { futimens(fd, t); close(fd); }
+		if (fd >= 0) { set_times(fd, t); close(fd); }
 	}
 	if (verbose) {
-		printf("total:");
-		for (int k = 0; k < NKIND; k++) printf(" %s %lu", kind_name[k], total[k]);
-		printf("; files rewritten %lu\n", files_fixed);
+		printf("total (fixed/found):");
+		for (int k = 0; k < NKIND; k++) printf(" %s %lu/%lu", kind_name[k], total_fixed[k], total_found[k]);
+		printf("; files changed %lu (%lu copied)\n", files_changed, files_copied);
 	}
 	return 0;
 }

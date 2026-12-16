@@ -1,11 +1,5 @@
 # sseops/x87ops lines allowed to differ from native, with the reason
 rcpps_r	# emulated exactly; hardware gives a 12-bit approximation
 rsqrtps_r	# same as rcpps
-cmpltps_r	# iSH runs cmpps as cmppd (docs/ish-bugs.md); cannot be trapped
-cmpleps_r	# same
 fptan	# iSH computes fsin/fcos in double precision; the emulation uses them
 fsincos	# same
-movlhps	# iSH reads a general register as memory for movlhps/movhlps (iSH patch 0002)
-movhlps	# same
-shufps0xb1	# iSH shufps overwrites dst while reading it (iSH patch 0002)
-shufps0xb1_m	# same
