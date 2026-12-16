@@ -20,20 +20,23 @@
 hidden long __ish_raw(long, long, long, long, long, long, long);
 hidden long __ish_fix(long, long, long, long, long, long, long, long);
 hidden long __ish_sigaction(long, const void *, void *, long);
+hidden long __ish_views(long, long, long, long, long, long, long, long);
 
 /* Numbers handled here before any real call: those that failed with
  * ENOSYS (or raised SIGSYS) once and have an emulation here, and from the
  * start: rt_sigaction (174, see __ish_sigaction), madvise (219: iSH
  * returns 0 for MADV_DONTNEED without discarding anything, see
- * emu_dontneed) and timer_create (259: iSH accepts SIGEV_SIGNAL but never
- * fires it). __ish_vsyscall and __ish_cp_pre skip the real call for these
+ * emu_dontneed), timer_create (259: iSH accepts SIGEV_SIGNAL but never
+ * fires it), and open and openat (5, 295: some /proc files, see
+ * ish_views.c). __ish_vsyscall and __ish_cp_pre skip the real call for these
  * and pass -ENOSYS. */
 static int nnp;
-hidden unsigned char __ish_skip[512] = { [174] = 1, [219] = 1, [259] = 1 };
+hidden unsigned char __ish_skip[512] = { [5] = 1, [174] = 1, [219] = 1, [259] = 1, [295] = 1 };
 
 /* i386 syscall numbers (fixed ABI). */
 #define NR_open                 5
 #define NR_read                 3
+#define NR_write                4
 #define NR_close                6
 #define NR_fcntl64              221
 #define NR_madvise              219
@@ -64,6 +67,18 @@ hidden unsigned char __ish_skip[512] = { [174] = 1, [219] = 1, [259] = 1 };
 #define NR_socketpair           360
 #define NR_getsockname          367
 #define NR_recvmsg              372
+#define NR_openat               295
+#define NR_ioctl                54
+#define NR_lseek                19
+#define NR_llseek               140
+#define NR_bind                 361
+#define NR_connect              362
+#define NR_getsockopt           365
+#define NR_getpeername          368
+#define NR_sendto               369
+#define NR_sendmsg              370
+#define NR_recvfrom             371
+#define NR_shutdown             373
 
 #define R(n,a,b,c,d,e,f) __ish_raw(n,(long)(a),(long)(b),(long)(c),(long)(d),(long)(e),(long)(f))
 
@@ -432,7 +447,28 @@ long __ish_fix(long r, long nr, long a, long b, long c, long d, long e, long f)
 		if (r == -EINVAL && a == 21 /* PR_GET_SECCOMP */) return 0;
 		return r;
 
+	case NR_open:
+	case NR_openat:
+		if (r == -ENOSYS) r = R(nr, a, b, c, d, 0, 0);
+		return __ish_views(r, nr, a, b, c, d, e, f);
+	case NR_write:
+		return r == -EBADF ? __ish_views(r, nr, a, b, c, d, e, f) : r;
+	case NR_ioctl:
+	case NR_lseek:
+	case NR_llseek:
+	case NR_bind:
+	case NR_connect:
+	case NR_getsockopt:
+	case NR_getsockname:
+	case NR_getpeername:
+	case NR_sendto:
+	case NR_sendmsg:
+	case NR_recvfrom:
+	case NR_shutdown:
+		return __ish_views(r, nr, a, b, c, d, e, f);
+
 	case NR_recvmsg: {
+		if (r == -EBADF) return __ish_views(r, nr, a, b, c, d, e, f);
 		/* iSH fails recvmsg with EINVAL when it cannot convert the
 		 * sender address of an unnamed AF_UNIX peer, after the data
 		 * (and any passed fds) are already taken. For AF_UNIX sockets,
@@ -462,11 +498,12 @@ long __ish_fix(long r, long nr, long a, long b, long c, long d, long e, long f)
 		 * fd-passing behaviour; message boundaries are not kept. */
 		if (r == -EINVAL && a == 1 /* AF_UNIX */ && (b & 0xf) == 5 /* SOCK_SEQPACKET */)
 			return R(nr, a, (b & ~0xf) | 1 /* SOCK_STREAM */, c, d, 0, 0);
-		return r;
+		return nr == NR_socket ? __ish_views(r, nr, a, b, c, d, e, f) : r;
 
 	case NR_rt_sigaction:
 		return __ish_sigaction(a, (void *)b, (void *)c, d);
 	case NR_setsockopt:
+		if (r == -EBADF) return __ish_views(r, nr, a, b, c, d, e, f);
 		/* iSH rejects the TCP keepalive timing options (TCP_KEEPIDLE,
 		 * TCP_KEEPINTVL, TCP_KEEPCNT), which libuv sets with every
 		 * keepalive socket, so Node's fetch failed to connect. Keepalive

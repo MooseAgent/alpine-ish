@@ -8,7 +8,7 @@ CFLAGS ?= -O2
 # no relocations (all symbols hidden, reached PC-relative or via GOTOFF).
 BLOB_CFLAGS = $(CFLAGS) -fPIC -fvisibility=hidden -fno-stack-protector -ffreestanding \
 	-fno-asynchronous-unwind-tables -Wall -Wextra -Wno-unused-parameter
-BLOB_OBJS = entry.o ish_vsyscall.o ish_traps_s.o ish_compat.o ish_traps.o blob_extra.o
+BLOB_OBJS = entry.o ish_vsyscall.o ish_traps_s.o ish_compat.o ish_traps.o ish_views.o blob_extra.o
 
 all: patch-libc fix-code
 
@@ -41,7 +41,7 @@ fix-code: fix-code.c x86len.h ish_abi.h ish_insn.h
 
 entry.o ish_vsyscall.o ish_traps_s.o: %.o: %.s
 	$(CC) -c -o $@ $<
-ish_compat.o ish_traps.o blob_extra.o: %.o: %.c ish_blob.h
+ish_compat.o ish_traps.o ish_views.o blob_extra.o: %.o: %.c ish_blob.h
 	$(CC) $(BLOB_CFLAGS) -c -o $@ $<
 
 clean:
