@@ -14,3 +14,15 @@ case ",${GODEBUG:-}," in
 *,asyncpreemptoff=*) ;;
 *) export GODEBUG="${GODEBUG:+$GODEBUG,}asyncpreemptoff=1" ;;
 esac
+
+# CPU feature choices. iSH reports SSE2 but not SSE, and emulates the
+# x87 FPU slowly. OpenBLAS then picks its Pentium III kernels, which do
+# double precision on the x87: OPENBLAS_CORETYPE=Northwood (Pentium 4,
+# SSE2) makes numpy's dgemm and solve about 10 times faster in iSH.
+# OpenSSL's SSE2 code for big-number arithmetic runs slower in iSH than
+# its plain integer code: without it a 2048-bit RSA signature (part of
+# many TLS handshakes) is about 2.7 times faster.
+# Both are ordinary code paths for CPUs without those features.
+: "${OPENBLAS_CORETYPE:=Northwood}"
+: "${OPENSSL_ia32cap:=~0x4000000}"
+export OPENBLAS_CORETYPE OPENSSL_ia32cap
