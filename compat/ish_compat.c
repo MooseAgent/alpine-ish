@@ -21,17 +21,19 @@ hidden long __ish_raw(long, long, long, long, long, long, long);
 hidden long __ish_fix(long, long, long, long, long, long, long, long);
 hidden long __ish_sigaction(long, const void *, void *, long);
 hidden long __ish_views(long, long, long, long, long, long, long, long);
+hidden void __ish_jit_map(long, long, unsigned long, unsigned long, long);
 
 /* Numbers handled here before any real call: those that failed with
  * ENOSYS (or raised SIGSYS) once and have an emulation here, and from the
  * start: rt_sigaction (174, see __ish_sigaction), madvise (219: iSH
  * returns 0 for MADV_DONTNEED without discarding anything, see
  * emu_dontneed), timer_create (259: iSH accepts SIGEV_SIGNAL but never
- * fires it), and open and openat (5, 295: some /proc files, see
- * ish_views.c). __ish_vsyscall and __ish_cp_pre skip the real call for these
+ * fires it), open and openat (5, 295: some /proc files, see
+ * ish_views.c), and mmap2, mprotect and munmap (192, 125, 91: writable
+ * and executable memory, see ish_traps.c). __ish_vsyscall and __ish_cp_pre skip the real call for these
  * and pass -ENOSYS. */
 static int nnp;
-hidden unsigned char __ish_skip[512] = { [5] = 1, [174] = 1, [219] = 1, [259] = 1, [295] = 1 };
+hidden unsigned char __ish_skip[512] = { [5] = 1, [91] = 1, [125] = 1, [174] = 1, [192] = 1, [219] = 1, [259] = 1, [295] = 1 };
 
 /* i386 syscall numbers (fixed ABI). */
 #define NR_open                 5
@@ -43,6 +45,8 @@ hidden unsigned char __ish_skip[512] = { [5] = 1, [174] = 1, [219] = 1, [259] = 
 #define NR_rt_sigaction         174
 #define NR_setsockopt           366
 #define NR_mmap2                192
+#define NR_mprotect             125
+#define NR_munmap               91
 #define NR_nanosleep            162
 #define NR_prctl                172
 #define NR_seccomp              354
@@ -447,6 +451,14 @@ long __ish_fix(long r, long nr, long a, long b, long c, long d, long e, long f)
 		if (r == -EINVAL && a == 21 /* PR_GET_SECCOMP */) return 0;
 		return r;
 
+	case NR_mmap2:
+	case NR_mprotect:
+	case NR_munmap:
+		/* routed here first: the real call, then note RWX memory */
+		if (r == -ENOSYS) r = R(nr, a, b, c, d, e, f);
+		if ((unsigned long)r < -4095UL)
+			__ish_jit_map(nr, r, a, b, c);
+		return r;
 	case NR_open:
 	case NR_openat:
 		if (r == -ENOSYS) r = R(nr, a, b, c, d, 0, 0);

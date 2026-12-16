@@ -8,7 +8,11 @@
  *    accesses near the top of the address space: reorder the prefixes in
  *    the code (66 65 ..., same meaning, same length) and retry.
  *
- * Both handlers are installed at startup only while the signal is at its
+ * 3. SIGSEGV from writes to memory a program mapped writable and
+ *    executable (JITs: V8), which the layer maps read-only: see "code
+ *    written in place" below.
+ *
+ * The handlers are installed at startup only while the signal is at its
  * default action, and a program that installs its own handler replaces
  * them. Anything they do not recognise resets the signal to SIG_DFL and
  * re-executes the instruction, so the normal crash still happens.
@@ -65,6 +69,7 @@ hidden void __ish_emu_sse(void *, unsigned char (*)[16], siginfo_t *);
 #define NR_close 6
 #define NR_mprotect 125
 #define NR_mmap2 192
+#define NR_munmap 91
 
 /* Note: iSH's sigreturn restores ZF, SF and PF from the signal frame but
  * keeps the old CF and OF, so ptest/popcnt below get CF/OF wrong (ZF is
@@ -859,12 +864,135 @@ static int fix_rep_prefix(unsigned long *g)
 	return ok ? 0 : -1;
 }
 
+/* ---------- SIGSEGV: code written in place ----------
+ * iSH runs its old translation of code that a program rewrites in place:
+ * its emulated writes never drop translations; only unmapping a page, or
+ * a kernel-side write (a copy-on-write fault, /proc/PID/mem) does. A JIT
+ * that writes code into writable and executable memory (V8, so Node.js
+ * and npm) then runs stale code: wrong results, crashes. iSH ignores
+ * PROT_EXEC and PROT_READ, so the only fault to catch is a write to a
+ * read-only page. Such memory is therefore kept read-only but for the
+ * last few pages written: a write elsewhere faults, and the handler drops
+ * that page's translations (a write of one of its bytes through
+ * /proc/PID/mem, which also gives the page a private copy, atomically),
+ * makes it writable, and makes the least recently opened one read-only
+ * again. Four stay open, so a write across two pages, or two threads
+ * writing, cannot make them take turns forever. Every change to the
+ * memory map (a JIT's garbage collector makes some) closes them all. A
+ * page rewritten after it ran, while it is still open, keeps stale code;
+ * JITs rarely do that.
+ * __ish_jit_map sees every successful mmap2, mprotect and munmap. */
+static struct { unsigned long s, e; } jitr[64];   /* page aligned, sorted */
+static int njit;
+static unsigned long jit_open[4];                  /* writable pages, oldest first; 0: none */
+static volatile int jit_lock;
+
+/* forget [s, e): it was unmapped or remapped */
+static void jit_cut(unsigned long s, unsigned long e)
+{
+	for (int i = 0; i < 4; i++)
+		if (jit_open[i] >= s && jit_open[i] < e) jit_open[i] = 0;
+	for (int i = 0; i < njit; i++) {
+		unsigned long a = jitr[i].s, b = jitr[i].e;
+		if (b <= s || a >= e) continue;
+		if (a < s && b > e) {                      /* split */
+			if (njit == 64) { jitr[i].e = s; continue; }
+			for (int k = njit; k > i + 1; k--) jitr[k] = jitr[k - 1];
+			jitr[i].e = s, jitr[i + 1].s = e, jitr[i + 1].e = b, njit++;
+			return;
+		}
+		if (a < s) jitr[i].e = s;
+		else if (b > e) jitr[i].s = e;
+		else { for (int k = i; k < njit - 1; k++) jitr[k] = jitr[k + 1]; njit--, i--; }
+	}
+}
+
+static int jit_add(unsigned long s, unsigned long e)
+{
+	int i = 0;
+	while (i < njit && jitr[i].e < s) i++;
+	if (i < njit && jitr[i].s <= e) {              /* touches region i: merge */
+		if (s < jitr[i].s) jitr[i].s = s;
+		if (e > jitr[i].e) jitr[i].e = e;
+		while (i + 1 < njit && jitr[i + 1].s <= jitr[i].e) {
+			if (jitr[i + 1].e > jitr[i].e) jitr[i].e = jitr[i + 1].e;
+			for (int k = i + 1; k < njit - 1; k++) jitr[k] = jitr[k + 1];
+			njit--;
+		}
+		return 1;
+	}
+	if (njit == 64) return 0;
+	for (int k = njit; k > i; k--) jitr[k] = jitr[k - 1];
+	jitr[i].s = s, jitr[i].e = e, njit++;
+	return 1;
+}
+
+/* r: the result of a successful call */
+hidden void __ish_jit_map(long nr, long r, unsigned long a, unsigned long len, long prot)
+{
+	unsigned long s = (nr == NR_mmap2 ? (unsigned long)r : a) & -4096UL;
+	unsigned long e = (s + len + 4095) & -4096UL;
+	int rwx = nr != NR_munmap && (prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC);
+	if (!rwx && !njit) return;
+	while (__sync_lock_test_and_set(&jit_lock, 1)) R(NR_sched_yield, 0, 0, 0, 0, 0, 0);
+	for (int i = 0; i < 4; i++)
+		if (jit_open[i]) {
+			if (jit_open[i] < s || jit_open[i] >= e)
+				R(NR_mprotect, jit_open[i], 4096, PROT_READ | PROT_EXEC, 0, 0, 0);
+			jit_open[i] = 0;
+		}
+	jit_cut(s, e);
+	if (rwx && jit_add(s, e)) R(NR_mprotect, s, e - s, prot & ~PROT_WRITE, 0, 0, 0);
+	__sync_lock_release(&jit_lock);
+}
+
+/* drop iSH's translations of one page: rewrite a byte of it through
+ * /proc/PID/mem (opened again after a fork) */
+static int jit_memfd = -1, jit_pid;
+static void jit_flush(unsigned long page)
+{
+	long pid = R(NR_getpid, 0, 0, 0, 0, 0, 0);
+	if (pid != jit_pid) {
+		char path[24] = "/proc/", *q = path + 6, t[12];
+		int n = 0;
+		for (long v = pid; v; v /= 10) t[n++] = '0' + v % 10;
+		while (n) *q++ = t[--n];
+		for (const char *m = "/mem"; (*q++ = *m++); ) ;
+		if (jit_memfd >= 0) R(NR_close, jit_memfd, 0, 0, 0, 0, 0);
+		jit_memfd = R(NR_open, path, 02 | 02000000 /* O_RDWR|O_CLOEXEC */, 0, 0, 0, 0);
+		jit_pid = pid;
+	}
+	unsigned char b = *(volatile unsigned char *)page;
+	if (jit_memfd >= 0) R(NR_pwrite64, jit_memfd, &b, 1, page, 0, 0);
+}
+
+static int jit_fault(unsigned long addr)
+{
+	unsigned long page = addr & -4096UL;
+	int hit = 0;
+	while (__sync_lock_test_and_set(&jit_lock, 1)) R(NR_sched_yield, 0, 0, 0, 0, 0, 0);
+	for (int i = 0; i < njit && !hit; i++) hit = page >= jitr[i].s && page < jitr[i].e;
+	int open = 0;
+	for (int i = 0; i < 4; i++) open |= jit_open[i] == page;
+	if (hit && !open) {
+		if (jit_open[0]) R(NR_mprotect, jit_open[0], 4096, PROT_READ | PROT_EXEC, 0, 0, 0);
+		for (int i = 0; i < 3; i++) jit_open[i] = jit_open[i + 1];
+		jit_flush(page);
+		R(NR_mprotect, page, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, 0, 0, 0);
+		jit_open[3] = page;
+	}
+	__sync_lock_release(&jit_lock);
+	return hit;
+}
+
 static void ish_sigsegv(int sig, siginfo_t *si, void *ctx)
 {
 	unsigned long *g = gregs(ctx);
 	unsigned char *ip = (unsigned char *)g[G_EIP];
 	unsigned long addr = (unsigned long)si->si_addr;
 	int n, gs = -1, os = -1;
+
+	if (njit && jit_fault(addr)) return;   /* retry the write */
 
 	for (n = 0; n < 5 && is_prefix(ip[n]); n++) {
 		if (ip[n] == 0x65) gs = n;
