@@ -28,6 +28,23 @@ hidden void *memset(void *d, int c, size_t n)
 #define NR_getsockopt 365
 #define NR_getsockname 367
 
+/* iSH writes all the fds a message carries but reports the length of
+ * the host's one-fd control message (24 bytes on a 64-bit host: 3 fds),
+ * so a program saw only some of them (Python's forkserver: "Len is 3
+ * but msg[0] is 8"). Report the length of the control message that was
+ * written, within the buffer the program gave. */
+static long fix_controllen(struct msghdr *m, socklen_t given, long r)
+{
+	struct cmsghdr *c = m->msg_control;
+	if (r >= 0 && c && given >= sizeof *c && m->msg_controllen >= sizeof *c && m->msg_controllen < c->cmsg_len
+	    && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+		socklen_t n = (c->cmsg_len + 3) & ~3u;
+		if (n > given) n = given, m->msg_flags |= MSG_CTRUNC;
+		m->msg_controllen = n;
+	}
+	return r;
+}
+
 /* recvmsg: patch-libc points libc's exported recvmsg symbol here.
  * iSH fails recvmsg with EINVAL when it cannot convert the sender address
  * of an unnamed AF_UNIX peer, after it has taken the data and any passed
@@ -40,7 +57,8 @@ long __ish_recvmsg(int fd, struct msghdr *m, int flags)
 {
 	long (*real)(int, struct msghdr *, int) =
 		(long (*)(int, struct msghdr *, int))((char *)&__ish_hdr + __ish_hdr.recvmsg_rel);
-	if (!m || !m->msg_name) return real(fd, m, flags);
+	socklen_t given = m ? m->msg_controllen : 0;
+	if (!m || !m->msg_name) return fix_controllen(m, given, real(fd, m, flags));
 	struct { unsigned short family; char rest[126]; } ss;
 	unsigned sl = sizeof ss;
 	int type = 0;
@@ -48,13 +66,13 @@ long __ish_recvmsg(int fd, struct msghdr *m, int flags)
 	if (__ish_raw(NR_getsockname, fd, (long)&ss, (long)&sl, 0, 0, 0) || sl < 2 || ss.family != AF_UNIX
 	    || __ish_raw(NR_getsockopt, fd, SOL_SOCKET, SO_TYPE, (long)&type, (long)&tl, 0)
 	    || type == SOCK_DGRAM)
-		return real(fd, m, flags);
+		return fix_controllen(m, given, real(fd, m, flags));
 	void *name = m->msg_name;
 	m->msg_name = 0;
 	long r = real(fd, m, flags);
 	m->msg_name = name;
 	if (r >= 0) m->msg_namelen = 0;
-	return r;
+	return fix_controllen(m, given, r);
 }
 
 hidden void *memmove(void *d, const void *s, size_t n)
