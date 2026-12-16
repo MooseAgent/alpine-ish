@@ -15,6 +15,7 @@ this project.
 | clock_nanosleep, clock_*_time64, futex_time64, close_range, faccessat2, fchmodat2 missing | ENOSYS in libc calls | emulated with older syscalls |
 | build 494 raises SIGSYS for a missing syscall instead of returning ENOSYS | the process dies (`Bad system call`) | SIGSYS handler emulates the call or returns ENOSYS |
 | build 494 kills the remaining threads when pid 1 exits | test harness only | tests do not run as pid 1 |
+| build 494 rejects TCP_KEEPIDLE, TCP_KEEPINTVL and TCP_KEEPCNT | Node's fetch could not connect | accepted; keepalive stays on with default timing |
 | futex ops other than WAIT/WAKE/REQUEUE, and FUTEX_CLOCK_REALTIME | condvars with timeouts, sem_timedwait | emulated (`emu_futex`) |
 | clocks BOOTTIME, MONOTONIC_RAW/COARSE, *_CPUTIME rejected | EINVAL | mapped to supported clocks |
 | timer_create with NULL sigevent faults; SIGEV_SIGNAL timers never fire | Python signal.setitimer users, timeouts | turned into SIGEV_THREAD_ID |
@@ -38,7 +39,7 @@ this project.
 | sigreturn keeps the old CF and OF | ptest/popcnt emulated in a signal return stale CF | translated sites are right (the thunk sets flags with popf) |
 | translated code is not invalidated when it is overwritten in place | JITs and self-modifying code see old code | open; the layer maps patched pages instead |
 | no seccomp | OpenSSH 10 `sshd` exits; use dropbear | open |
-| Node.js 18 to 26 crash at startup | node, npm unusable | open, not diagnosed |
+| Node.js 26: crashes at startup on upstream master; on build 494 it runs, but npm install aborts in V8 (`Check failed`) and console.log writes nothing to the Linux build's passthrough stdout (a pipe or pty works) | npm unusable | open, not diagnosed; the silent SSE bugs are a likely cause |
 | GCC 15 miscompiles calls with varargs when run inside iSH | C code compiled on the device can be wrong (likely also why the pip C-extension test fails) | needs iSH: with the SSE fixes above applied, GCC 15 compiles the test correctly, so those bugs hit GCC's own code. GCC 10 (Alpine 3.14) is not affected |
 | no /proc/loadavg | procps `uptime`, psutil | open |
 | sigtimedwait does not return pending signals | rare | open |

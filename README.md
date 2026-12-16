@@ -46,7 +46,8 @@ failures come from iSH itself and only a new iSH release can fix them.
 The main ones: `cmpps`, `movlhps`/`movhlps` and some `shufps` masks
 compute wrong results without any error, so numpy's FFT is wrong and the
 GCC 15 in this image can miscompile code when it runs inside iSH (GCC 10
-on the old Alpine 3.14 image does not). Node.js crashes, OpenSSH 10's
+on the old Alpine 3.14 image does not). Node.js runs, but `npm install`
+fails, and Node crashes outright on upstream iSH master. OpenSSH 10's
 `sshd` needs seccomp (use `dropbear` instead), and `/proc/loadavg` is
 missing. See [docs/ish-bugs.md](docs/ish-bugs.md).
 
