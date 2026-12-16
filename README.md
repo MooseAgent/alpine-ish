@@ -48,9 +48,9 @@ CPU) until `apk fix` reinstalls them.
 The image is tested on the App Store iSH (1.3.2, build 494). Some
 failures come from iSH itself and only a new iSH release can fix them.
 The main ones: `cmpps`, `cmppd`, `movlhps`/`movhlps` and some `shufps`
-masks compute wrong results without any error, so numpy's FFT and some
-OpenBLAS kernels are wrong. (The one such form GCC 15 relies on is
-rewritten in installed binaries by `fix-code`, so GCC works.) Go
+masks compute wrong results without any error, so some numpy, scipy
+and OpenBLAS routines can be wrong. (`fix-code` rewrites the shufpd form
+in installed binaries, which fixed GCC 15 and numpy's FFT.) Go
 programs need `GODEBUG=asyncpreemptoff=1`, which login shells set; the
 static `go` tool can still crash. Node.js runs, but `npm install` fails,
 and Node crashes outright on upstream iSH master. `/proc/loadavg` is

@@ -31,7 +31,7 @@ wget https	PASS
 openssl	PASS	
 openssl s_server/s_client	PASS	
 ssh-keygen	PASS	
-sshd + ssh localhost	FAIL	OpenSSH 10 needs seccomp; use dropbear
+sshd + ssh localhost	PASS
 rsync local	PASS	
 gpg	PASS	
 nc listen/connect	PASS	
@@ -47,7 +47,7 @@ tmux session	PASS
 screen	PASS	
 man	PASS	
 gcc C (pthreads)	PASS	
-gcc varargs codegen	FAIL	gcc miscompiles varargs calls inside iSH
+gcc varargs codegen	PASS
 g++ C++17	PASS	
 cmake + make	PASS	
 perl	PASS	
@@ -69,7 +69,7 @@ hyperfine	PASS
 starship	PASS	
 jq	PASS	
 yq (Go)	PASS	
-gh (Go)	FLAKY	network timing
+gh (Go)	PASS
 rclone (Go)	FLAKY	network timing
 git-lfs (Go)	PASS	
 dropbear + ssh localhost	PASS	

@@ -16,12 +16,12 @@ hashing_crypto_stdlib	PASS
 ctypes_libc	PASS	
 decimal_fractions_math	PASS	
 venv_pip_pure	PASS	
-pip_build_c_extension	FAIL	gcc varargs bug
+pip_build_c_extension	PASS
 curses_readline	PASS	
 requests_https	PASS	
 httpx_async	PASS	
 aiohttp_server_client	PASS	
-numpy_core	FAIL	iSH runs cmpps as cmppd
+numpy_core	PASS
 pandas_core	PASS	
 scipy_core	PASS	
 matplotlib_png	PASS	
