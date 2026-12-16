@@ -35,7 +35,7 @@ mkdir -p "$DEST"
 mapfile -t args < <(docker_args)
 docker run "${args[@]}" \
 	-e ALPINE_BRANCH="$BRANCH" -e IMAGE_NAME="$NAME" -e STOCK="$STOCK" \
-	-e COMPAT_VERSION="$COMPAT_VERSION" -e REPO_SLUG="${REPO_SLUG:-}" \
+	-e COMPAT_VERSION="$COMPAT_VERSION" -e REPO_SLUG="$REPO_SLUG" \
 	-v "$SRC:/src:ro" -v "$DEST:/out" \
 	"$IMAGE" linux32 sh ${BUILD_TRACE:+-x} /src/container-build.sh
 ls -l "$DEST"

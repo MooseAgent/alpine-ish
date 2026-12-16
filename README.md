@@ -7,8 +7,9 @@ package repository, and `apk upgrade` works as on any Alpine system.
 
 ## Install
 
-1. Download `alpine-ish-<version>-x86.tar.gz` from the latest release and
-   check it against the `.sha256` file.
+1. Download `alpine-ish-<version>-x86.tar.gz` from the
+   [latest release](https://github.com/MooseAgent/alpine-ish/releases/latest)
+   and check it against the `.sha256` file.
 2. In iSH, open Settings, then Filesystems, import the tarball and boot
    from it. This needs an iSH version with filesystem import.
 3. Use it like Alpine: `apk update && apk upgrade`, `apk add ...`.
@@ -65,4 +66,12 @@ and reports differences.
 | `ish-patches/` | patches to iSH: test harness fixes and fixes for iSH itself |
 | `docs/` | design notes and the list of known iSH bugs |
 
-Maintainers: see [MAINTAINING.md](MAINTAINING.md).
+Maintainers: see [MAINTAINING.md](MAINTAINING.md). A test-by-test
+comparison with the iSH default image (Alpine 3.14) is in
+[docs/comparison-3.14.md](docs/comparison-3.14.md).
+
+## License
+
+MIT, see [LICENSE](LICENSE). The patches in `ish-patches/` modify iSH,
+which is licensed under GPLv3 with the additional terms in its
+`LICENSE.IOS`; see [ish-patches/README.md](ish-patches/README.md).
