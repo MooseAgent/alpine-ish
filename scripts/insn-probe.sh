@@ -22,9 +22,9 @@ cat "$dir/probe-dyn" > "$r/data/root/probe-dyn"
 "$ROOT/scripts/ish-run.sh" "$r" /dev/null /root/probe-dyn > "$dir/ish-dyn.txt"
 # class per encoding: ok, silent (no trap, wrong), emulated (trap, the
 # layer gets it right), missing (trap, the layer cannot); then the table
-python3 - "$dir" "$ROOT/compat/ish_insn.h" "$ISH_COMMIT" <<'PY'
-import sys
-d, out, ish = sys.argv[1:]
+python3 - "$dir" "$ROOT/compat/ish_insn.h" "$ISH_COMMIT" "$CACHE/ish-src/kernel/calls.c" <<'PY'
+import re, sys
+d, out, ish, calls = sys.argv[1:]
 def load(f):
     return {p[0]: p[1:] for p in (l.split() for l in open(f"{d}/{f}")) if len(p) == 4}
 n, s, y = load("native.txt"), load("ish-static.txt"), load("ish-dyn.txt")
@@ -58,6 +58,22 @@ static const unsigned ish_emulated[3][4][2][8] = {{
     for m in range(3):
         f.write("\t{" + ",".join(" {" + ",".join(" { " + ", ".join(f"0x{x:08x}" for x in w[m][p][fm]) + " }"
                 for fm in range(2)) + " }" for p in range(4)) + " }" + ("," if m < 2 else "") + "\n")
+    f.write("};\n")
+    # syscalls iSH has (an entry in syscall_table); others raise SIGSYS
+    src = open(calls).read()
+    i = src.index("syscall_table[]")
+    nums = [int(x) for x in re.findall(r"\[(\d+)\]\s*=", src[i:src.index("};", i)])]
+    n = max(nums) + 1
+    bits = [0] * ((n + 31) // 32)
+    for x in nums: bits[x >> 5] |= 1 << (x & 31)
+    f.write(f"""
+/* Bit (nr & 31) of word nr >> 5 is set when iSH has syscall nr; it sends
+ * SIGSYS for the others, and for nr >= ISH_NSYSCALLS. */
+#define ISH_NSYSCALLS {n}
+static const unsigned ish_syscalls[{len(bits)}] = {{
+""")
+    for i in range(0, len(bits), 7):
+        f.write("\t" + " ".join(f"0x{x:08x}," for x in bits[i:i + 7]) + "\n")
     f.write("};\n")
 PY
 echo "wrote compat/ish_insn.h"

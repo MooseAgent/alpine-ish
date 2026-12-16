@@ -1,5 +1,7 @@
 /* fix-code: rewrite, in installed files, the i386 instructions that iSH
- * executes wrongly without raising any error (docs/ish-bugs.md).
+ * executes wrongly without raising any error (docs/ish-bugs.md), the ones
+ * it lacks (each would cost a SIGILL and the layer's emulation), and the
+ * int $0x80 of Go programs, which bypass the layer.
  *
  *   fix-code [-n] [-v] [-r] [--since FILE] PATH...   fix files, or the
  *            files in directories (-r: and below); -n: report only
@@ -11,11 +13,12 @@
  * was last modified, and touches FILE when done.
  *
  * Cost model (iSH runs this code emulated, so every byte decoded counts):
- *  - Only byte pairs 0F 12, 0F 16, 0F C2, 0F C6 can start a wrong
- *    instruction. One pass finds them; only the functions that contain
- *    one are decoded, from the function start (from .eh_frame_hdr and
- *    the symbol tables), which gives the same boundaries as a sweep of
- *    the whole section.
+ *  - Only some byte pairs (0F 12, 0F 16, 0F C2, 0F C6, the opcodes in
+ *    ish_insn.h, and CD 80 in Go code) can start an instruction to fix.
+ *    One pass finds them; only the functions that contain one are
+ *    decoded, from the function start (from .eh_frame_hdr, the symbol
+ *    tables and Go's .gopclntab), which gives the same boundaries as a
+ *    sweep of the whole section.
  *  - Files are changed in place: a fix of the same length is a 5-byte
  *    write, other fixes add a segment of stubs at the end of the file.
  *    The whole file is written again only when a running process has
@@ -33,6 +36,11 @@
  *                                    first two lanes stay in place
  *  cmppd, cmpps                   -> cmpsd/cmpss per lane, through 48 or
  *                                    64 bytes of stack below %esp
+ *  an instruction iSH lacks       -> a call to the layer's emulator when
+ *  (dynamic files only)              the libc carries ISH_ABI_MARK, the
+ *                                    instruction itself otherwise
+ *  int $0x80 in Go code           -> -ENOSYS for a syscall iSH lacks when
+ *                                    the CPU is iSH's, the call otherwise
  * A fix longer than the original goes in a stub: the site becomes
  * "jmp stub", and the stub ends with a jump back. A site shorter than 5
  * bytes takes the next instructions into the stub with it, but only
@@ -44,6 +52,7 @@
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,8 +65,8 @@
 #include "ish_abi.h"
 #include "ish_insn.h"
 
-enum { K_SHUFPD, K_MOVLHPS, K_MOVHLPS, K_SHUFPS, K_CMPPS, K_CMPPD, K_EMU, NKIND };
-static const char *kind_name[NKIND] = { "shufpd", "movlhps", "movhlps", "shufps", "cmpps", "cmppd", "emulated" };
+enum { K_SHUFPD, K_MOVLHPS, K_MOVHLPS, K_SHUFPS, K_CMPPS, K_CMPPD, K_EMU, K_SYS, NKIND };
+static const char *kind_name[NKIND] = { "shufpd", "movlhps", "movhlps", "shufps", "cmpps", "cmppd", "emulated", "syscall" };
 static int dry, verbose, recursive;
 static struct timespec since;
 static int have_since;
@@ -86,6 +95,7 @@ struct img {
 	unsigned got;               /* .got.plt (or .got) address: base of @GOTOFF */
 	int has_stubs;              /* already has our stub segment */
 	int dynamic;                /* runs with musl's shared libc, so with the layer */
+	unsigned pcln_off, pcln_size, pcln_sh;   /* Go's .gopclntab: a Go program */
 };
 struct sect { unsigned va, off, size; };
 
@@ -128,6 +138,8 @@ static void img_init(struct img *f, unsigned char *m, size_t size)
 			if (f->sh[i].sh_name >= ss->sh_size || ss->sh_offset + ss->sh_size > size) continue;
 			const char *n = (const char *)m + ss->sh_offset + f->sh[i].sh_name;
 			if (!strcmp(n, ".got.plt") || (!f->got && !strcmp(n, ".got"))) f->got = f->sh[i].sh_addr;
+			if (!strcmp(n, ".gopclntab") && f->sh[i].sh_offset + (size_t)f->sh[i].sh_size <= size)
+				f->pcln_off = f->sh[i].sh_offset, f->pcln_size = f->sh[i].sh_size, f->pcln_sh = i;
 		}
 	}
 	for (unsigned i = 0; i < f->eh->e_phnum; i++)
@@ -143,6 +155,46 @@ static void img_init(struct img *f, unsigned char *m, size_t size)
 		const Elf32_Dyn *d = (const void *)(m + p->p_offset);
 		for (unsigned j = 0; j < p->p_filesz / sizeof *d && d[j].d_tag != DT_NULL; j++)
 			if (d[j].d_tag == DT_NEEDED) f->dynamic = 1;
+	}
+}
+
+/* Go functions from .gopclntab (Go 1.18 and later): pcHeader, then a
+ * table of nfunc+1 (entry offset, data offset) pairs from the start of
+ * Go's text; the last entry is the end of the text. That start is in
+ * runtime.firstmoduledata (pcHeader's textStart is 0): the words
+ * { pcHeader, funcnametab } in writable data, text at +88. */
+static unsigned go_text(const struct img *f, const unsigned char *h)
+{
+	uint32_t pcva = f->sh[f->pcln_sh].sh_addr, names, w[2], text;
+	memcpy(&names, h + 20, 4);
+	for (unsigned i = 0; i < f->eh->e_shnum; i++) {
+		const Elf32_Shdr *sc = &f->sh[i];
+		if (sc->sh_type != SHT_PROGBITS || (sc->sh_flags & (SHF_WRITE | SHF_EXECINSTR)) != SHF_WRITE
+		    || sc->sh_offset + (size_t)sc->sh_size > f->size || sc->sh_size < 96)
+			continue;
+		const unsigned char *p = f->m + sc->sh_offset;
+		for (unsigned j = 0; j + 96 <= sc->sh_size; j += 4) {
+			memcpy(w, p + j, 8);
+			if (w[0] == pcva && w[1] == pcva + names) return memcpy(&text, p + j + 88, 4), text;
+		}
+	}
+	return 0;
+}
+
+static void add_go_funcs(const struct img *f, uvec *a, uvec *rs)
+{
+	const unsigned char *h = f->m + f->pcln_off;
+	uint32_t magic, nfunc, text, tab;
+	if (f->pcln_size < 40) return;
+	memcpy(&magic, h, 4), memcpy(&nfunc, h + 8, 4), memcpy(&tab, h + 36, 4);
+	if ((magic != 0xfffffff1 && magic != 0xfffffff0) || h[6] != 1 || h[7] != 4 || tab > f->pcln_size
+	    || nfunc >= (f->pcln_size - tab) / 8 || !(text = go_text(f, h)))
+		return;
+	for (uint32_t i = 0; i < nfunc; i++) {
+		uint32_t s, e;
+		memcpy(&s, h + tab + 8 * i, 4), memcpy(&e, h + tab + 8 * i + 8, 4);
+		PUSH(*a, text + s);
+		if (e > s) { PUSH(*rs, text + s); PUSH(*rs, text + e); }
 	}
 }
 
@@ -232,6 +284,7 @@ static int cie_enc(const struct img *f, long off)
  * exact [start, end) ranges; code there is known to be code. */
 static void add_anchors(const struct img *f, uvec *a, uvec *rs)
 {
+	if (f->pcln_size) add_go_funcs(f, a, rs);
 	for (unsigned i = 0; i < f->eh->e_phnum; i++) {
 		if (f->ph[i].p_type != PT_GNU_EH_FRAME) continue;
 		long off = va2off(f, f->ph[i].p_vaddr);
@@ -460,6 +513,39 @@ static int emit_fix(struct buf *b, const unsigned char *p, const struct x86_insn
 		E(0x58, 0x9d); emit(b, p, n);                      /* 1: pop %eax; popfl; the instruction */
 		return 0;                                          /* 2: */
 	}
+	case K_SYS: {
+		/* A syscall iSH lacks fails with ENOSYS here instead of raising
+		 * SIGSYS, which kills a Go program (os/exec probes pidfd_open).
+		 * "Lacks": not in iSH's table (ish_insn.h), and the CPU is iSH's
+		 * (CPUID leaf 1 has SSE2 without SSE, which no real CPU has), so
+		 * a real kernel still gets every call. No stack is touched after
+		 * the int $0x80 (clone, vfork). */
+		uint32_t nsys = ISH_NSYSCALLS, z = 0, sse = 0x06000000, sse2 = 0x04000000;
+		E(0x9c, 0x3d); emit(b, &nsys, 4);                  /* pushfl; cmp $n,%eax */
+		E(0x73, 0); size_t j1 = b->n - 1;                  /* jae 1f */
+		E(0x51, 0xe8, 0, 0, 0, 0); size_t l0 = b->n;       /* push %ecx; call 0f */
+		E(0x59, 0x0f, 0xa3, 0x81); size_t dsp = b->n;      /* 0: pop %ecx; bt %eax,table-0b(%ecx) */
+		emit(b, &z, 4);
+		E(0x59, 0x72, 0); size_t j2 = b->n - 1;            /* pop %ecx; jc 3f */
+		size_t l1 = b->n;
+		E(0x53, 0x51, 0x52, 0x50);                         /* 1: push %ebx, %ecx, %edx, %eax */
+		E(0xb8, 1, 0, 0, 0, 0x0f, 0xa2);                   /* mov $1,%eax; cpuid */
+		E(0x81, 0xe2); emit(b, &sse, 4);                   /* and $(SSE|SSE2),%edx */
+		E(0x81, 0xfa); emit(b, &sse2, 4);                  /* cmp $SSE2,%edx */
+		E(0x58, 0x5a, 0x59, 0x5b);                         /* pop %eax, %edx, %ecx, %ebx */
+		E(0x75, 0); size_t j3 = b->n - 1;                  /* jne 3f: a real CPU */
+		E(0x9d, 0xb8, 0xda, 0xff, 0xff, 0xff);            /* popfl; mov $-ENOSYS,%eax */
+		E(0xeb, 0); size_t j4 = b->n - 1;                  /* jmp 2f */
+		size_t l3 = b->n;
+		E(0x9d, 0xcd, 0x80);                               /* 3: popfl; int $0x80 */
+		E(0xeb, sizeof ish_syscalls);                      /* jmp 2f */
+		size_t tab = b->n;
+		emit(b, ish_syscalls, sizeof ish_syscalls);        /* bit set for each syscall iSH has */
+		b->v[j1] = l1 - (j1 + 1), b->v[j2] = l3 - (j2 + 1), b->v[j3] = l3 - (j3 + 1), b->v[j4] = b->n - (j4 + 1);
+		int32_t d32 = (int32_t)(tab - l0);
+		memcpy(b->v + dsp, &d32, 4);
+		return 0;                                          /* 2: */
+	}
 	case K_CMPPS:
 		E(0x8d, 0x64, 0x24, 0xc0);                         /* lea -64(%esp),%esp */
 		E(0x0f, 0x11, 0x04 | x << 3, 0x24);
@@ -534,8 +620,10 @@ static void decode_region(const struct img *f, const struct sect *s, struct regi
 		if (is_branch(p, &d)) in.flags |= F_BRANCH;
 		if (is_indirect_jmp(p, &d)) in.flags |= F_INDIRECT, r->indirect = 1;
 		int k = classify(p, &d);
+		/* int $0x80 in Go code: Go makes its own syscalls */
+		if (f->pcln_size && d.map == 0 && d.op == 0xcd && p[d.imm_at] == 0x80) k = K_SYS, in.flags = 0;
 		if (k >= 0) pl->found[k]++;
-		if (k >= 0 && (k != K_EMU || emu_ok)) in.kind = k;
+		if (k >= 0 && (k != K_EMU || emu_ok) && (k != K_SYS || r->exact)) in.kind = k;
 		PUSH(r->ins, in);
 		va += len;
 	}
@@ -582,6 +670,36 @@ static int in_code(const struct sect *secs, size_t nsec, unsigned va)
 }
 
 /* drop stub sites some branch, jump table or address in data may enter */
+/* addresses of the words R_386_RELATIVE relocates (REL and RELR
+ * sections); 0 without section headers */
+static int relative_relocs(const struct img *f, uvec *out)
+{
+	if (!f->sh) return 0;
+	for (unsigned i = 0; i < f->eh->e_shnum; i++) {
+		const Elf32_Shdr *sc = &f->sh[i];
+		if (sc->sh_offset + (size_t)sc->sh_size > f->size) continue;
+		const unsigned char *p = f->m + sc->sh_offset;
+		if (sc->sh_type == SHT_REL && sc->sh_entsize == sizeof(Elf32_Rel))
+			for (unsigned j = 0; j + sizeof(Elf32_Rel) <= sc->sh_size; j += sizeof(Elf32_Rel)) {
+				Elf32_Rel r;
+				memcpy(&r, p + j, sizeof r);
+				if (ELF32_R_TYPE(r.r_info) == R_386_RELATIVE) PUSH(*out, r.r_offset);
+			}
+		if (sc->sh_type == 19 /* SHT_RELR */) {
+			unsigned next = 0;
+			for (unsigned j = 0; j + 4 <= sc->sh_size; j += 4) {
+				uint32_t e;
+				memcpy(&e, p + j, 4);
+				if (!(e & 1)) { PUSH(*out, e); next = e + 4; continue; }
+				for (int b = 1; b < 32; b++)
+					if (e >> b & 1) PUSH(*out, next + 4 * (b - 1));
+				next += 31 * 4;
+			}
+		}
+	}
+	return 1;
+}
+
 static void prune_targets(const struct img *f, const struct sect *secs, size_t nsec, struct plan *pl)
 {
 	uvec bad = {0};
@@ -647,19 +765,32 @@ static void prune_targets(const struct img *f, const struct sect *secs, size_t n
 	/* code addresses in data: jump tables (GCC's hold @GOTOFF values) and
 	 * pointers to labels. Every word of the non-code sections is taken as
 	 * one, absolute and @GOTOFF: tables of any function, including those
-	 * never decoded, may point into a stub's range (a .cold part). */
+	 * never decoded, may point into a stub's range (a .cold part). In a
+	 * position-independent file an absolute address needs a relocation,
+	 * so there only the words R_386_RELATIVE relocates are absolute
+	 * ones (small integers in data would look like addresses). */
+	uvec rel = {0};
+	int pic = f->eh->e_type == ET_DYN && relative_relocs(f, &rel);
+	for (size_t i = 0; i < rel.n; i++) {
+		long o = va2off(f, rel.v[i]);
+		unsigned w;
+		if (o < 0 || o + 4 > (long)f->size) continue;
+		memcpy(&w, f->m + o, 4);
+		if (w - lo_va < hi_va - lo_va && range_hit(pl, w)) PUSH(bad, w);
+	}
+	free(rel.v);
 	if (f->sh)
 		for (unsigned i = 0; i < f->eh->e_shnum; i++) {
 			const Elf32_Shdr *sc = &f->sh[i];
 			if (sc->sh_type != SHT_PROGBITS || (sc->sh_flags & SHF_EXECINSTR) || !(sc->sh_flags & SHF_ALLOC)
-			    || sc->sh_offset + (size_t)sc->sh_size > f->size)
-				continue;
+			    || sc->sh_offset + (size_t)sc->sh_size > f->size || i == f->pcln_sh)
+				continue;   /* Go's pclntab holds offsets only */
 			const unsigned char *p = f->m + sc->sh_offset;
 			for (unsigned j = 0; j + 4 <= sc->sh_size; j += 4) {
 				unsigned w, g;
 				memcpy(&w, p + j, 4);
 				g = f->got + w;
-				if (w - lo_va < hi_va - lo_va && range_hit(pl, w)) PUSH(bad, w);
+				if (!pic && w - lo_va < hi_va - lo_va && range_hit(pl, w)) PUSH(bad, w);
 				if (f->got && g - lo_va < hi_va - lo_va && range_hit(pl, g)) PUSH(bad, g);
 			}
 		}
@@ -812,26 +943,33 @@ static void plan_file(const struct img *f, struct plan *pl)
 	qsort(anc.v, anc.n, sizeof *anc.v, cmp_u32);
 	qsort(rs.v, rs.n / 2, 2 * sizeof *rs.v, cmp_u32);   /* pairs, by start */
 
+	uvec cand = {0};
 	for (size_t i = 0; i < nsec; i++) {
 		const struct sect *s = &secs[i];
-		const unsigned char *p = f->m + s->off;
+		const unsigned char *p = f->m + s->off, *end = p + s->size;
+		/* where an instruction to fix could start: one pass over the
+		 * bytes 0F, and in Go code over CD (int $0x80) */
+		cand.n = 0;
+		for (const unsigned char *q = p; (q = find_byte(q, end, 0x0f)) < end; q++)
+			if (q + 1 < end && maybe_wrong(q, end)) PUSH(cand, s->va + (unsigned)(q - p));
+		for (const unsigned char *q = p; f->pcln_size && (q = find_byte(q, end, 0xcd)) + 1 < end; q++)
+			if (q[1] == 0x80) PUSH(cand, s->va + (unsigned)(q - p));
+		qsort(cand.v, cand.n, sizeof *cand.v, cmp_u32);
 		unsigned last_end = 0;
-		/* one pass over the bytes 0F */
-		const unsigned char *end = p + s->size;
-		for (const unsigned char *q = p; (q = find_byte(q, end, 0x0f)) < end; q++) {
-			if (q + 1 >= end || !maybe_wrong(q, end)) continue;
-				unsigned va = s->va + (q - p), start;
-				if (va < last_end) continue;   /* region already decoded */
-				unsigned rend = next_anchor(anc.v, anc.n, va, &start);
-				int exact = exact_range(&rs, va, &start, &rend);
-				if (start < s->va) start = s->va;
-				if (rend > s->va + s->size) rend = s->va + s->size;
-				struct region r = { start, rend, 0, exact, {0} };
-				decode_region(f, s, &r, pl);
-				last_end = rend;
-				plan_region(f, pl, pl->reg.n, &r);
+		for (size_t c = 0; c < cand.n; c++) {
+			unsigned va = cand.v[c], start;
+			if (va < last_end) continue;   /* region already decoded */
+			unsigned rend = next_anchor(anc.v, anc.n, va, &start);
+			int exact = exact_range(&rs, va, &start, &rend);
+			if (start < s->va) start = s->va;
+			if (rend > s->va + s->size) rend = s->va + s->size;
+			struct region r = { start, rend, 0, exact, {0} };
+			decode_region(f, s, &r, pl);
+			last_end = rend;
+			plan_region(f, pl, pl->reg.n, &r);
 		}
 	}
+	free(cand.v);
 	prune_targets(f, secs, nsec, pl);
 	for (size_t i = 0; i < pl->sites.n; i++) {
 		const struct site *s = &pl->sites.v[i];
@@ -874,12 +1012,28 @@ static void emit_branch(struct buf *b, const unsigned char *p, unsigned va, unsi
 	emit(b, &rel, 4);
 }
 
+/* zero bytes after the program headers, before any section: room for
+ * one more header (Go's linker leaves a page there) */
+static int phdr_room(const struct img *f)
+{
+	size_t end = f->eh->e_phoff + (size_t)f->eh->e_phnum * sizeof(Elf32_Phdr);
+	if (end + sizeof(Elf32_Phdr) > f->size || !f->sh) return 0;
+	for (size_t i = 0; i < sizeof(Elf32_Phdr); i++)
+		if (f->m[end + i]) return 0;
+	for (unsigned i = 0; i < f->eh->e_shnum; i++)
+		if (f->sh[i].sh_type != SHT_NULL && f->sh[i].sh_offset >= f->eh->e_phoff
+		    && f->sh[i].sh_offset < end + sizeof(Elf32_Phdr) && f->sh[i].sh_size)
+			return 0;
+	return 1;
+}
+
 /* stub segment: placed after every other segment, page aligned in the
  * file and in memory; uses the PT_NOTE program header (only tools read
  * notes), which must come after the first PT_LOAD (iSH takes AT_PHDR's
- * base from the first one) */
+ * base from the first one), or a new header after the others when there
+ * is room (*append) */
 static int build(const struct img *f, struct plan *pl, struct buf *stubs, struct buf *patches,
-                 Elf32_Phdr *newph, unsigned *phidx, size_t *stub_off)
+                 Elf32_Phdr *newph, unsigned *phidx, size_t *stub_off, int *append)
 {
 	unsigned maxva = 0, first_load = ~0u, note = ~0u, seg = ~0u;
 	int any_stub = 0;
@@ -899,6 +1053,7 @@ static int build(const struct img *f, struct plan *pl, struct buf *stubs, struct
 	int grow = old && old->p_offset + old->p_filesz == f->size && old->p_vaddr + old->p_memsz == maxva;
 	unsigned base = grow ? old->p_vaddr + old->p_filesz : (maxva + 0xfff) & ~0xfffu;
 	*stub_off = grow ? f->size : (f->size + 0xfff) & ~(size_t)0xfff;
+	if (any_stub && !grow && note == ~0u && !f->has_stubs && phdr_room(f)) note = f->eh->e_phnum, *append = 1;
 	if (any_stub && !grow && (note == ~0u || f->has_stubs)) {
 		/* no slot (or stubs added before): keep same-length fixes only */
 		size_t w = 0;
@@ -1035,7 +1190,8 @@ static void fix_file(int dirfd, const char *name, const char *path)
 	Elf32_Phdr nph;
 	unsigned phidx = 0;
 	size_t stub_off = 0;
-	int any_stub = pl.sites.n ? build(&f, &pl, &stubs, &patches, &nph, &phidx, &stub_off) : 0;
+	int append = 0;
+	int any_stub = pl.sites.n ? build(&f, &pl, &stubs, &patches, &nph, &phidx, &stub_off, &append) : 0;
 
 	unsigned long found = 0, fixed = 0;
 	for (int k = 0; k < NKIND; k++) {
@@ -1063,13 +1219,21 @@ static void fix_file(int dirfd, const char *name, const char *path)
 			out = openat(dirfd, name, O_WRONLY | O_CLOEXEC);
 		}
 		int ok = out >= 0;
-		/* order: stubs, then the program header, then the sites, so
-		 * every intermediate file is correct */
+		/* order: stubs, then the program header (a new one counts once
+		 * e_phnum does), then the sites, so every intermediate file is
+		 * correct */
 		if (ok && any_stub) {
 			static const unsigned char zero[4096];
 			size_t pad = stub_off - size;
 			ok = !pwrite_all(out, zero, pad, size) && !pwrite_all(out, stubs.v, stubs.n, stub_off)
 			  && !pwrite_all(out, &nph, sizeof nph, f.eh->e_phoff + (off_t)phidx * sizeof nph);
+			for (unsigned i = 0; ok && append && i < f.eh->e_phnum; i++)
+				if (f.ph[i].p_type == PT_PHDR) {
+					Elf32_Word sz[2] = { f.ph[i].p_filesz + sizeof nph, f.ph[i].p_memsz + sizeof nph };
+					ok = !pwrite_all(out, sz, sizeof sz, f.eh->e_phoff + (off_t)i * sizeof nph + 16);
+				}
+			Elf32_Half n = f.eh->e_phnum + 1;
+			if (ok && append) ok = !pwrite_all(out, &n, sizeof n, offsetof(Elf32_Ehdr, e_phnum));
 		}
 		for (size_t i = 0; ok && i < patches.n; ) {
 			uint32_t hdr[2];
