@@ -28,7 +28,7 @@ __ish_skip_ref1:
 	jae 2f
 	addl $4,%esp
 	ret
-5:	pushl $-38              # -ENOSYS, skip the doomed real call
+5:	pushl $-4095            # SKIPPED: the real call was not made
 	jmp 4f
 2:	xchgl %eax,(%esp)       # (%esp) = r, eax = nr
 4:	pushl %ebx
@@ -114,7 +114,7 @@ __ish_skip_ref2:
 	jne 2f
 1:	ret
 2:	addl $4,%esp            # back in musl's frame, as after int $0x80
-	movl $-38,%eax
+	movl $-4095,%eax        # SKIPPED
 	jmp __ish_cp_ret
 .size __ish_cp_pre,.-__ish_cp_pre
 

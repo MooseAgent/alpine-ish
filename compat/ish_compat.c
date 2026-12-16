@@ -20,6 +20,15 @@
 hidden long __ish_raw(long, long, long, long, long, long, long);
 hidden long __ish_fix(long, long, long, long, long, long, long, long);
 hidden long __ish_sigaction(long, const void *, void *, long);
+hidden int __ish_seccomp_on(void);
+hidden int __ish_seccomp_mode(void);
+hidden long __ish_seccomp(long, long, long);
+hidden long __ish_seccomp_check(long, long, long, long, long, long, long);
+extern unsigned char __ish_known[512];
+/* a number iSH lacks: later calls skip the real syscall */
+#define MARK_MISSING(nr) (__ish_skip[nr] = __ish_known[nr] = 1)
+/* what __ish_vsyscall and __ish_cp_pre pass for a call they skipped */
+#define SKIPPED (-4095)
 
 /* Numbers handled here before any real call: those that failed with
  * ENOSYS (or raised SIGSYS) once and have an emulation here, and from the
@@ -27,7 +36,8 @@ hidden long __ish_sigaction(long, const void *, void *, long);
  * returns 0 for MADV_DONTNEED without discarding anything, see
  * emu_dontneed) and timer_create (259: iSH accepts SIGEV_SIGNAL but never
  * fires it). __ish_vsyscall and __ish_cp_pre skip the real call for these
- * and pass -ENOSYS. */
+ * and pass SKIPPED. */
+hidden int __ish_nnp;
 hidden unsigned char __ish_skip[512] = { [174] = 1, [219] = 1, [259] = 1 };
 
 /* i386 syscall numbers (fixed ABI). */
@@ -41,6 +51,7 @@ hidden unsigned char __ish_skip[512] = { [174] = 1, [219] = 1, [259] = 1 };
 #define NR_mmap2                192
 #define NR_nanosleep            162
 #define NR_prctl                172
+#define NR_seccomp              354
 #define NR_ugetrlimit           191
 #define NR_futex                240
 #define NR_gettid               224
@@ -343,6 +354,19 @@ long __ish_fix(long r, long nr, long a, long b, long c, long d, long e, long f)
 	long x;
 	struct ts32 t32;
 
+	if (r == SKIPPED) {
+		r = -ENOSYS;
+		/* with a seccomp filter every call is skipped to come here */
+		if (__ish_seccomp_on()) {
+			x = __ish_seccomp_check(nr, a, b, c, d, e, f);
+			if (x != 1) return x;
+			if (!__ish_known[nr]) {
+				r = R(nr, a, b, c, d, e, f);
+				if ((unsigned long)r < -4095ul) return r;
+			}
+		}
+	}
+
 	switch (nr) {
 	case NR_clock_gettime:
 	case NR_clock_getres:
@@ -353,7 +377,7 @@ long __ish_fix(long r, long nr, long a, long b, long c, long d, long e, long f)
 	case NR_clock_gettime64:
 	case NR_clock_getres_time64:
 		if (r != -ENOSYS) return r;
-		__ish_skip[nr] = 1;
+		MARK_MISSING(nr);
 		x = nr == NR_clock_gettime64 ? NR_clock_gettime : NR_clock_getres;
 		t32.s = t32.ns = 0;
 		r = R(x, a, &t32, 0, 0, 0, 0);
@@ -367,12 +391,12 @@ long __ish_fix(long r, long nr, long a, long b, long c, long d, long e, long f)
 
 	case NR_clock_nanosleep:
 		if (r != -ENOSYS && r != -EINVAL) return r;
-		if (r == -ENOSYS) __ish_skip[nr] = 1;
+		if (r == -ENOSYS) MARK_MISSING(nr);
 		return emu_clock_nanosleep(a, b, ((struct ts32 *)c)->s, ((struct ts32 *)c)->ns,
 		                           (struct ts32 *)d, 0);
 	case NR_clock_nanosleep_time64:
 		if (r != -ENOSYS) return r;
-		__ish_skip[nr] = 1;
+		MARK_MISSING(nr);
 		return emu_clock_nanosleep(a, b, ((struct ts64 *)c)->s, ((struct ts64 *)c)->ns,
 		                           0, (struct ts64 *)d);
 
@@ -383,7 +407,7 @@ long __ish_fix(long r, long nr, long a, long b, long c, long d, long e, long f)
 		if (r != -ENOSYS) return r;
 		/* After the first ENOSYS every futex call comes here first;
 		 * pass the ops iSH has straight through. */
-		__ish_skip[nr] = 1;
+		MARK_MISSING(nr);
 		x = b & 127;
 		if (nr == NR_futex && (x == FUTEX_WAKE || x == FUTEX_REQUEUE
 		    || (x == FUTEX_WAIT && !(b & FUTEX_CLOCK_RT))))
@@ -421,6 +445,14 @@ long __ish_fix(long r, long nr, long a, long b, long c, long d, long e, long f)
 		 * nothing to control. Report the defaults instead of EINVAL. */
 		if (r == -EINVAL && a == 4 /* PR_SET_DUMPABLE */ && (b == 0 || b == 1)) return 0;
 		if (r == -EINVAL && a == 3 /* PR_GET_DUMPABLE */) return 1;
+		/* no_new_privs: sandboxes (OpenSSH's sshd-auth) refuse to run
+		 * without it. iSH cannot enforce it; report it as set. */
+		if (r == -EINVAL && a == 38 /* PR_SET_NO_NEW_PRIVS */ && b == 1) return __ish_nnp = 1, 0;
+		if (r == -EINVAL && a == 39 /* PR_GET_NO_NEW_PRIVS */) return __ish_nnp;
+		/* seccomp, enforced by the layer (ish_seccomp.c) */
+		if (r == -EINVAL && a == 22 /* PR_SET_SECCOMP */ && (b == 1 || b == 2))
+			return __ish_seccomp(b - 1, 0, c);
+		if (r == -EINVAL && a == 21 /* PR_GET_SECCOMP */) return __ish_seccomp_mode();
 		return r;
 
 	case NR_recvmsg: {
@@ -474,12 +506,17 @@ long __ish_fix(long r, long nr, long a, long b, long c, long d, long e, long f)
 
 	case NR_close_range:
 		if (r != -ENOSYS) return r;
-		__ish_skip[nr] = 1;
+		MARK_MISSING(nr);
 		return emu_close_range(a, b, c);
 
 	case NR_faccessat2:
 		if (r == -ENOSYS && !d) return R(NR_faccessat, a, b, c, 0, 0, 0);
 		return r;
+
+	case NR_seccomp:
+		if (r != -ENOSYS) return r;
+		MARK_MISSING(nr);
+		return __ish_seccomp(a, b, c);
 
 	case NR_fchmodat2:
 		if (r == -ENOSYS && !d) return R(NR_fchmodat, a, b, c, 0, 0, 0);

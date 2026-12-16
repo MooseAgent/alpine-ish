@@ -847,6 +847,13 @@ static void install(int sig, void (*h)(int, siginfo_t *, void *))
 hidden long __ish_fix(long, long, long, long, long, long, long, long);
 hidden void __ish_sigsys(int, siginfo_t *, void *);
 
+/* whether the program set its own handler for sig (one the layer owns) */
+hidden int __ish_app_has_handler(int sig)
+{
+	int i = slot(sig);
+	return i >= 0 && owned[i] && app_act[i].handler != SIG_DFL && app_act[i].handler != SIG_IGN;
+}
+
 hidden void __ish_emu_sys(void *ctx, unsigned char (*x)[16])
 {
 	unsigned long *g = gregs(ctx);
