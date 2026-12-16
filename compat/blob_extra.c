@@ -83,11 +83,22 @@ hidden void *memchr(const void *s, int c, size_t n)
 hidden long __ish_fix(long, long, long, long, long, long, long, long);
 #define NR_clock_gettime64 403
 
+static unsigned rejected; /* clock ids < 32 the vDSO refused once */
+
 int __ish_clock_gettime(int clk, void *ts)
 {
 	int (*real)(int, void *) = (int (*)(int, void *))((char *)&__ish_hdr + __ish_hdr.cgt_rel);
-	int r = real(clk, ts);
-	if (r == 0) return 0;
-	/* success leaves errno as set by the failed attempt, which POSIX allows */
-	return __ish_fix(-38, NR_clock_gettime64, clk, (long)ts, 0, 0, 0, 0) == 0 ? 0 : r;
+	unsigned bit = (unsigned)clk < 32 ? 1u << clk : 0;
+	if (!(rejected & bit)) {
+		int r = real(clk, ts);
+		if (r == 0) return 0;
+		if (__ish_fix(-38, NR_clock_gettime64, clk, (long)ts, 0, 0, 0, 0) != 0) return r;
+		/* success leaves errno as set by the failed attempt, which POSIX allows */
+		rejected |= bit;
+		return 0;
+	}
+	/* a clock the vDSO refused before: skip it (libuv reads
+	 * CLOCK_MONOTONIC_COARSE in every loop iteration) */
+	long k = __ish_fix(-38, NR_clock_gettime64, clk, (long)ts, 0, 0, 0, 0);
+	return k == 0 ? 0 : real(clk, ts);
 }

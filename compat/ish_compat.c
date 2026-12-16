@@ -37,6 +37,7 @@ hidden unsigned char __ish_skip[512] = { [174] = 1, [219] = 1, [259] = 1 };
 #define NR_fcntl64              221
 #define NR_madvise              219
 #define NR_rt_sigaction         174
+#define NR_setsockopt           366
 #define NR_mmap2                192
 #define NR_nanosleep            162
 #define NR_prctl                172
@@ -456,6 +457,14 @@ long __ish_fix(long r, long nr, long a, long b, long c, long d, long e, long f)
 
 	case NR_rt_sigaction:
 		return __ish_sigaction(a, (void *)b, (void *)c, d);
+	case NR_setsockopt:
+		/* iSH rejects the TCP keepalive timing options (TCP_KEEPIDLE,
+		 * TCP_KEEPINTVL, TCP_KEEPCNT), which libuv sets with every
+		 * keepalive socket, so Node's fetch failed to connect. Keepalive
+		 * itself (SO_KEEPALIVE) works; accept the timing and keep the
+		 * defaults. */
+		if (r == -EINVAL && b == 6 /* IPPROTO_TCP */ && c >= 4 && c <= 6) return 0;
+		return r;
 	case NR_madvise:
 		/* routed here first; do the real call, then fix DONTNEED */
 		if (r == -ENOSYS) r = R(nr, a, b, c, 0, 0, 0);
