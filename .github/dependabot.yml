@@ -1,4 +1,6 @@
-# Keeps the pinned action SHAs in .github/workflows/ current.
+# Official actions (actions/*) are referenced by major tag and float
+# within it; Dependabot only proposes new majors. Any third-party action
+# must be pinned to a full commit SHA, which Dependabot keeps current.
 version: 2
 updates:
   - package-ecosystem: github-actions
