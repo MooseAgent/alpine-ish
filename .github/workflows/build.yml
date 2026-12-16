@@ -88,13 +88,18 @@ jobs:
         run: scripts/build-image.sh ${{ matrix.version }}
       - name: Test (smoke)
         if: needs.plan.outputs.mode == 'check'
-        run: scripts/test.sh smoke ${{ matrix.version }}
+        run: scripts/test.sh smoke ${{ matrix.version }} 2>&1 | tee -a out/ci.log
       - name: Test (full)
         if: needs.plan.outputs.mode != 'check'
-        run: scripts/test.sh full ${{ matrix.version }}
+        run: scripts/test.sh full ${{ matrix.version }} 2>&1 | tee -a out/ci.log
       - name: Launch sweep
         if: needs.plan.outputs.mode != 'check'
-        run: scripts/sweep.sh ${{ matrix.version }}
+        run: scripts/sweep.sh ${{ matrix.version }} 2>&1 | tee -a out/ci.log
+      - name: Show the end of the log as an annotation
+        if: failure()
+        run: |
+          msg=$(tail -n 40 out/ci.log 2>/dev/null | sed -e 's/%/%25/g' | sed -e ':a;N;$!ba;s/\n/%0A/g')
+          echo "::error title=end of test log::$msg"
       - name: Reports
         if: always()
         run: |
@@ -111,6 +116,8 @@ jobs:
             out/${{ matrix.version }}/*.sha256
             out/${{ matrix.version }}/*.apk
             out/${{ matrix.version }}/manifest
+            out/${{ matrix.version }}/report.tar.gz
+            out/ci.log
           retention-days: 14
       - name: Release
         if: needs.plan.outputs.mode == 'release' && matrix.ish == 'release'
