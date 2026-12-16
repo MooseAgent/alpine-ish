@@ -5,7 +5,6 @@
  *            files in directories (-r: and below); -n: report only
  *   fix-code --list FILE     instruction starts of a full linear sweep,
  *                            one address per line (to check x86len.h)
- *   fix-code --sites FILE    the sites found, one per line
  *
  * Run by the ish-compat apk trigger on every directory a package
  * changed. --since skips files whose status did not change after FILE
@@ -57,7 +56,7 @@
 
 enum { K_SHUFPD, K_MOVLHPS, K_MOVHLPS, K_SHUFPS, K_CMPPS, K_CMPPD, NKIND };
 static const char *kind_name[NKIND] = { "shufpd", "movlhps", "movhlps", "shufps", "cmpps", "cmppd" };
-static int dry, verbose, recursive, mode_sites;
+static int dry, verbose, recursive;
 static struct timespec since;
 static int have_since;
 static unsigned long total_found[NKIND], total_fixed[NKIND], files_changed, files_copied;
@@ -827,10 +826,6 @@ static void fix_file(int dirfd, const char *name, const char *path)
 	size_t stub_off = 0;
 	int any_stub = pl.sites.n ? build(&f, &pl, &stubs, &patches, &nph, &phidx, &stub_off) : 0;
 
-	if (mode_sites) {
-		for (size_t i = 0; i < pl.sites.n; i++)
-			printf("%x %u %s\n", pl.sites.v[i].va, pl.sites.v[i].len, pl.sites.v[i].inplace ? "inplace" : "stub");
-	}
 	unsigned long found = 0, fixed = 0;
 	for (int k = 0; k < NKIND; k++) {
 		found += pl.found[k], fixed += pl.fixed[k];
@@ -953,7 +948,6 @@ int main(int argc, char **argv)
 		if (!strcmp(argv[i], "-n")) dry = 1;
 		else if (!strcmp(argv[i], "-v")) verbose = 1;
 		else if (!strcmp(argv[i], "-r")) recursive = 1;
-		else if (!strcmp(argv[i], "--sites")) mode_sites = dry = 1;
 		else if (!strcmp(argv[i], "--since") && i + 1 < argc) stamp = argv[++i];
 		else { fprintf(stderr, "usage: fix-code [-n] [-v] [-r] [--since FILE] PATH...\n"); return 2; }
 	}
