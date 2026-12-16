@@ -19,7 +19,9 @@ docker run "${args[@]}" -v "$img:/in.tar.gz:ro" -v "$(cd "$(dirname "$list")" &&
 		cat "$EXTRA_CA_CERT" >> /etc/ssl/certs/ca-certificates.crt
 		cp /etc/ssl/certs/ca-certificates.crt /r/etc/ssl/certs/ca-certificates.crt
 	fi
+	# package scripts run chrooted in /r and expect the basic devices
+	for d in "null 1 3" "zero 1 5" "random 1 8" "urandom 1 9"; do set -- $d; mknod -m 666 "/r/dev/$1" c "$2" "$3"; done
 	apk --root /r --arch x86 update -q
 	apk --root /r --arch x86 add -q $(cat /list) >&2 || echo "apk add reported errors" >&2
-	rm -rf /r/var/cache/apk/*
+	rm -f /r/dev/null /r/dev/zero /r/dev/random /r/dev/urandom
 	tar --numeric-owner -czf "/out/$OUT" -C /r .'
