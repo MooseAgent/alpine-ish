@@ -1,6 +1,6 @@
 /* SSE/SSE2 packed operations that iSH implements itself (no emulation in
  * the layer). Output must match native; the known iSH bugs are listed in
- * allowed-diffs.txt and fixed by ish-patches/upstream/0002. */
+ * allowed-diffs.txt. */
 #include <stdio.h>
 typedef unsigned char v16 __attribute__((vector_size(16), aligned(16)));
 static v16 A, B;
@@ -14,6 +14,8 @@ int main(void){
  BIN("addsd");BIN("subsd");BIN("mulsd");BIN("divsd");BIN("movsd");BIN("unpcklps");BIN("unpckhps");{ v16 d=A; __asm__ volatile("movlhps %1,%0":"+x"(d):"x"(B)); show("movlhps",d); d=A; __asm__ volatile("movhlps %1,%0":"+x"(d):"x"(B)); show("movhlps",d);}BIN("addps");BIN("mulps");BIN("subps");BIN("xorps");BIN("andps");BIN("movaps");BIN("movapd");BIN("movups");BIN("movupd");
  BIN("punpcklqdq");BIN("punpckhqdq");BIN("paddq");BIN("psubq");BIN("pmuludq");
  IMM("shufpd",0);IMM("shufpd",1);IMM("shufpd",2);IMM("shufpd",3);IMM("shufps",0x1b);IMM("shufps",0x4e);IMM("shufps",0xb1);IMM("pshufd",0x4e);IMM("pshuflw",0x1b);IMM("pshufhw",0x1b);
+ /* same register: iSH gets $1 wrong; fix-code rewrites it (compat/fix-code.c) */
+ { v16 d=A; __asm__ volatile("shufpd $1,%0,%0":"+x"(d)); show("shufpd1_same",d); d=A; __asm__ volatile("shufpd $3,%0,%0":"+x"(d)); show("shufpd3_same",d); }
  { v16 d=A; double m=7.5; __asm__ volatile("movhpd %1,%0":"+x"(d):"m"(m)); show("movhpd",d); d=A; __asm__ volatile("movlpd %1,%0":"+x"(d):"m"(m)); show("movlpd",d);
    d=A; __asm__ volatile("movhps %1,%0":"+x"(d):"m"(db)); show("movhps",d); d=A; __asm__ volatile("movlps %1,%0":"+x"(d):"m"(db)); show("movlps",d);
    double o=0; __asm__ volatile("movhpd %1,%0":"=m"(o):"x"(A)); printf("movhpd_st %g\n",o); __asm__ volatile("movlpd %1,%0":"=m"(o):"x"(A)); printf("movlpd_st %g\n",o);

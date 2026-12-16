@@ -10,7 +10,8 @@ nat="$rep/unit"
 for bin in "$nat"/*.bin; do
 	t=$(basename "$bin" .bin)
 	[ -n "${UNIT_RECHECK:-}" ] || {
-	"$ROOT/scripts/ish-run.sh" "$r" /dev/null /bin/sh -c "cat > /root/$t; chmod +x /root/$t" < "$bin"
+	# fix-code runs on it as the apk trigger does on installed binaries
+	"$ROOT/scripts/ish-run.sh" "$r" /dev/null /bin/sh -c "cat > /root/$t; chmod +x /root/$t; [ ! -x /usr/libexec/ish-compat/fix-code ] || /usr/libexec/ish-compat/fix-code /root/$t" < "$bin"
 	# not as pid 1: when pid 1 exits, iSH kills the remaining threads
 	timeout 300 "$ROOT/scripts/ish-run.sh" "$r" "$nat/$t.klog" /bin/sh -c "/root/$t" > "$nat/$t.ish" 2>&1 || true
 	}

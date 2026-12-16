@@ -1,0 +1,12 @@
+#!/bin/sh
+# Patch musl's libc, then fix the instructions iSH executes wrongly in
+# every binary already installed (new versions may fix more of them).
+/usr/libexec/ish-compat/patch-libc /lib/ld-musl-i386.so.1 || {
+	echo "* ish-compat: musl was not patched (see above); programs run without the iSH fixes." >&2
+	echo "* ish-compat: please report this with: apk info -v musl ish-compat" >&2
+}
+echo "* ish-compat: checking installed binaries for instructions iSH gets wrong" >&2
+mkdir -p /var/lib/ish-compat
+/usr/libexec/ish-compat/fix-code -r /bin /sbin /lib /usr/bin /usr/sbin /usr/lib /usr/libexec
+touch /var/lib/ish-compat/fix-code.stamp
+exit 0

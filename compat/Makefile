@@ -1,6 +1,6 @@
 # Build patch-libc with the compat blob inside it. Runs in an Alpine x86
 # container (scripts/build-compat.sh) or on iSH itself.
-#   make            patch-libc (static) and blob.bin
+#   make            patch-libc (static), blob.bin and fix-code (static)
 #   make check      relocation and symbol checks on the blob
 CC ?= gcc
 CFLAGS ?= -O2
@@ -10,7 +10,7 @@ BLOB_CFLAGS = $(CFLAGS) -fPIC -fvisibility=hidden -fno-stack-protector -ffreesta
 	-fno-asynchronous-unwind-tables -Wall -Wextra -Wno-unused-parameter
 BLOB_OBJS = entry.o ish_vsyscall.o ish_traps_s.o ish_compat.o ish_traps.o ish_seccomp.o blob_extra.o
 
-all: patch-libc
+all: patch-libc fix-code
 
 blob.elf: $(BLOB_OBJS) blob.ld
 	$(CC) -nostdlib -shared -Wl,-T,blob.ld -Wl,--no-undefined -Wl,--build-id=none -Wl,--no-warn-rwx-segments -o $@ $(BLOB_OBJS) -lgcc
@@ -36,11 +36,14 @@ blob_data.o: blob.bin
 patch-libc: patch-libc.c ish_blob.h blob_syms.h blob_data.o
 	$(CC) $(CFLAGS) -static -Wall -Wextra -o $@ patch-libc.c blob_data.o
 
+fix-code: fix-code.c x86len.h
+	$(CC) $(CFLAGS) -static -Wall -Wextra -o $@ fix-code.c
+
 entry.o ish_vsyscall.o ish_traps_s.o: %.o: %.s
 	$(CC) -c -o $@ $<
 ish_compat.o ish_traps.o ish_seccomp.o blob_extra.o: %.o: %.c ish_blob.h
 	$(CC) $(BLOB_CFLAGS) -c -o $@ $<
 
 clean:
-	rm -f *.o blob.elf blob.bin blob_syms.h blob_data.s patch-libc
+	rm -f *.o blob.elf blob.bin blob_syms.h blob_data.s patch-libc fix-code
 .PHONY: all clean

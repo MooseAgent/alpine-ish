@@ -7,3 +7,4 @@ compat/blob_syms.h
 compat/blob_data.s
 compat/patch-libc
 *.rsa
+compat/fix-code
