@@ -3,6 +3,7 @@
 # is changed to __ish_entry, which runs before any musl code:
 #
 #   - installs the SIGILL/SIGSEGV emulation (ish_traps.c), raw syscalls only
+#   - with ISH_STRACE set, routes every syscall through __ish_fix to log it
 #   - sets AT_SYSINFO in the auxiliary vector to __ish_vsyscall, so musl
 #     installs it as the syscall entry (%gs:16) of every thread
 #   - writes the absolute address of __ish_skip into the two syscall
@@ -28,6 +29,11 @@ __ish_entry:
 	movl %esp,%ebp
 	andl $-16,%esp
 	call __ish_install_traps
+	leal 8(%ebp),%eax       # argc, argv, envp: for ISH_STRACE
+	subl $12,%esp
+	pushl %eax
+	call __ish_trace_init
+	addl $16,%esp
 	call 1f
 1:	popl %ecx
 	addl $_GLOBAL_OFFSET_TABLE_+[.-1b],%ecx

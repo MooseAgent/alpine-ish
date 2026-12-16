@@ -1055,10 +1055,12 @@ static void install(int sig, void (*h)(int, siginfo_t *, void *))
  * through %gs:16 skip the real syscall (and the signal). */
 hidden long __ish_fix(long, long, long, long, long, long, long, long);
 hidden void __ish_sigsys(int, siginfo_t *, void *);
+extern hidden unsigned char __ish_skip[512];
 
 hidden void __ish_emu_sys(void *ctx, unsigned char (*x)[16])
 {
 	unsigned long *g = gregs(ctx);
+	if (g[G_EAX] < 512) __ish_skip[g[G_EAX]] = 1;   /* missing: not called again (ISH_STRACE) */
 	g[G_EAX] = __ish_fix(-ENOSYS, g[G_EAX], g[G_EBX], g[G_ECX], g[G_EDX],
 	                     g[G_ESI], g[G_EDI], g[G_EBP]);
 }

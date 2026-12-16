@@ -28,4 +28,6 @@ package() {
 	install -Dm755 "$builddir/patch-libc" "$pkgdir/usr/libexec/ish-compat/patch-libc"
 	install -Dm755 "$builddir/fix-code" "$pkgdir/usr/libexec/ish-compat/fix-code"
 	install -Dm644 "$startdir/ish-compat.sh" "$pkgdir/etc/profile.d/ish-compat.sh"
+	install -Dm755 "$startdir/ish-strace" "$pkgdir/usr/bin/ish-strace"
+	install -Dm644 "$startdir/i386-syscalls.tsv" "$pkgdir/usr/share/ish-compat/i386-syscalls.tsv"
 }

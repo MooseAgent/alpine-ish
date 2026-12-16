@@ -375,8 +375,83 @@ static long emu_dontneed(unsigned long a, unsigned long len)
 	return 0;
 }
 
+/* ISH_STRACE=FILE: append a line per syscall made through the layer,
+ * "pid nr a b c d = result", for ish-strace (iSH has no ptrace). Every
+ * number is then marked 2 in __ish_skip, so it comes through __ish_fix,
+ * which still makes the real call. Each process opens FILE itself. */
+static int trace_fd = -1;
+
+static char *hex(char *p, unsigned long v)
+{
+	char t[8];
+	int n = 0;
+	do t[n++] = "0123456789abcdef"[v & 15]; while (v >>= 4);
+	*p++ = '0', *p++ = 'x';
+	while (n) *p++ = t[--n];
+	return p;
+}
+
+static void trace(long nr, long a, long b, long c, long d, long r, int done)
+{
+	char line[96], *p = line, t[12];
+	unsigned long v = R(NR_getpid, 0, 0, 0, 0, 0, 0);
+	int n = 0;
+	do t[n++] = '0' + v % 10; while (v /= 10);
+	while (n) *p++ = t[--n];
+	*p++ = ' ';
+	v = nr;
+	do t[n++] = '0' + v % 10; while (v /= 10);
+	while (n) *p++ = t[--n];
+	long args[4] = { a, b, c, d };
+	for (int i = 0; i < 4; i++) *p++ = ' ', p = hex(p, args[i]);
+	*p++ = ' ', *p++ = '=', *p++ = ' ';
+	if (!done) *p++ = '?';
+	else if ((unsigned long)r < 0x10000 || (unsigned long)r > -4096UL) {   /* a number or -errno */
+		v = r < 0 ? -r : r;
+		if (r < 0) *p++ = '-';
+		do t[n++] = '0' + v % 10; while (v /= 10);
+		while (n) *p++ = t[--n];
+	} else {
+		p = hex(p, r);   /* an address */
+	}
+	*p++ = '\n';
+	R(NR_write, trace_fd, line, p - line, 0, 0, 0);
+}
+
+hidden void __ish_trace_init(long *sp)
+{
+	char **env = (char **)(sp + sp[0] + 2);
+	for (; *env; env++) {
+		const char *s = *env, *k = "ISH_STRACE=";
+		while (*k && *s == *k) s++, k++;
+		if (*k || !*s) continue;
+		long fd = R(NR_open, s, 01 | 02000 | 0100 | 02000000 /* O_WRONLY|O_APPEND|O_CREAT|O_CLOEXEC */, 0644, 0, 0, 0);
+		if (fd < 0) return;
+		/* out of the way of the program's own fds */
+		trace_fd = R(NR_fcntl64, fd, 1030 /* F_DUPFD_CLOEXEC */, 900, 0, 0, 0);
+		R(NR_close, fd, 0, 0, 0, 0, 0);
+		if (trace_fd < 0) return;
+		for (int i = 0; i < 512; i++)
+			if (!__ish_skip[i]) __ish_skip[i] = 2;
+		return;
+	}
+}
+
+static long fix(long r, long nr, long a, long b, long c, long d, long e, long f);
+
 __attribute__((force_align_arg_pointer))
 long __ish_fix(long r, long nr, long a, long b, long c, long d, long e, long f)
+{
+	if (trace_fd < 0) return fix(r, nr, a, b, c, d, e, f);
+	/* exit and execve do not come back: log them first */
+	if (nr == 1 || nr == 252 || nr == 11) trace(nr, a, b, c, d, 0, 0);
+	if (r == -ENOSYS && nr < 512 && __ish_skip[nr] == 2) r = R(nr, a, b, c, d, e, f);
+	r = fix(r, nr, a, b, c, d, e, f);
+	trace(nr, a, b, c, d, r, 1);
+	return r;
+}
+
+static long fix(long r, long nr, long a, long b, long c, long d, long e, long f)
 {
 	long x;
 	struct ts32 t32;
