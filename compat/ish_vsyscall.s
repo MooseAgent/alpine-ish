@@ -28,7 +28,7 @@ __ish_skip_ref1:
 	jae 2f
 	addl $4,%esp
 	ret
-5:	pushl $-4095            # SKIPPED: the real call was not made
+5:	pushl $-38              # -ENOSYS, skip the doomed real call
 	jmp 4f
 2:	xchgl %eax,(%esp)       # (%esp) = r, eax = nr
 4:	pushl %ebx
@@ -81,14 +81,6 @@ __ish_raw:
 	ret
 .size __ish_raw,.-__ish_raw
 
-# Signal return trampoline for the handlers installed in ish_traps.c.
-.global __ish_restore_rt
-.hidden __ish_restore_rt
-.type __ish_restore_rt,@function
-__ish_restore_rt:
-	movl $173,%eax          # rt_sigreturn
-	int $128
-.size __ish_restore_rt,.-__ish_restore_rt
 
 # Entry of musl's cancellable syscalls (__syscall_cp_asm), which use
 # int $0x80 directly instead of %gs:16. patch-libc replaced the two loads
@@ -114,7 +106,7 @@ __ish_skip_ref2:
 	jne 2f
 1:	ret
 2:	addl $4,%esp            # back in musl's frame, as after int $0x80
-	movl $-4095,%eax        # SKIPPED
+	movl $-38,%eax
 	jmp __ish_cp_ret
 .size __ish_cp_pre,.-__ish_cp_pre
 

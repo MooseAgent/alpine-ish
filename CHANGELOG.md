@@ -32,8 +32,9 @@ musl's libc patched by the ish-compat apk trigger.
   a stub segment appended to the file. GCC 15 miscompiled varargs calls
   on the device before. The apk trigger runs it on every package change;
   it decodes only the functions around candidate bytes.
-- seccomp filters run in the layer and no_new_privs is reported as set,
-  so OpenSSH 10's sshd works.
+- no_new_privs and seccomp filters are accepted and not enforced (iSH
+  is a single user's tool with nothing to isolate), so OpenSSH 10's
+  sshd works.
 - The layer's signal handlers restore CF and OF on return (iSH's
   sigreturn does not).
 - Login shells set `GODEBUG=asyncpreemptoff=1`: iSH shares one signal

@@ -36,7 +36,6 @@ struct k_sigaction {
 #ifndef SA_RESTORER
 #define SA_RESTORER 0x04000000
 #endif
-hidden void __ish_restore_rt(void);
 
 /* musl keeps the thread pointer at %gs:0 */
 static unsigned long tp(void)
@@ -830,8 +829,9 @@ static void install(int sig, void (*h)(int, siginfo_t *, void *))
 {
 	struct k_sigaction old, ka = {
 		.handler = (void (*)(int))(void (*)(void))h,
-		.flags = SA_SIGINFO | SA_RESTORER,
-		.restorer = __ish_restore_rt,
+		/* no restorer: iSH always returns through its vDSO, and the
+		 * stubs return through __ish_sigreturn */
+		.flags = SA_SIGINFO,
 	};
 	int i = slot(sig);
 	if (R(NR_rt_sigaction, sig, 0, &old, _NSIG/8, 0, 0) == 0 && old.handler == SIG_DFL
@@ -846,13 +846,6 @@ static void install(int sig, void (*h)(int, siginfo_t *, void *))
  * through %gs:16 skip the real syscall (and the signal). */
 hidden long __ish_fix(long, long, long, long, long, long, long, long);
 hidden void __ish_sigsys(int, siginfo_t *, void *);
-
-/* whether the program set its own handler for sig (one the layer owns) */
-hidden int __ish_app_has_handler(int sig)
-{
-	int i = slot(sig);
-	return i >= 0 && owned[i] && app_act[i].handler != SIG_DFL && app_act[i].handler != SIG_IGN;
-}
 
 hidden void __ish_emu_sys(void *ctx, unsigned char (*x)[16])
 {

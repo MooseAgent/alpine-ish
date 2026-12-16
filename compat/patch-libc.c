@@ -113,10 +113,8 @@ static void undo(struct ish_blob_hdr *h)
 	memcpy(buf + hc.phdr_off, hc.orig_phdr, sizeof hc.orig_phdr);
 	memcpy(buf + hc.cp_off, hc.orig_cp, 5);
 	if (hc.sym_off) memcpy(buf + hc.sym_off, &hc.orig_sym_value, 4);
-	if (hc.version >= 2) {
-		memcpy(buf + hc.cp_pre_off, hc.orig_cp_pre, 8);
-		if (hc.cgt_sym_off) memcpy(buf + hc.cgt_sym_off, &hc.orig_cgt_value, 4);
-	}
+	memcpy(buf + hc.cp_pre_off, hc.orig_cp_pre, 8);
+	if (hc.cgt_sym_off) memcpy(buf + hc.cgt_sym_off, &hc.orig_cgt_value, 4);
 	size = hc.orig_size;
 }
 

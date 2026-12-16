@@ -33,7 +33,7 @@ this project.
 | movlhps/movhlps (register forms) read a general register as a memory address | wrong results, no crash: OpenBLAS, numpy, scipy | `fix-code` replaces them with unpcklpd, unpckhpd and pshufd |
 | shufps writes lane 0 before reading lane 1, and with the same register reads lanes it already wrote | wrong results for some masks: OpenBLAS, numpy, scipy, rustc, php | `fix-code` replaces them with pshufd plus a shufps mask iSH gets right |
 | (the four rows above) | about 1.6% of the sites cannot take a stub safely (a branch may land inside the instructions the jump would cover) and stay wrong | `fix-code -n -v PATH` counts them |
-| no seccomp; prctl PR_SET_NO_NEW_PRIVS gives EINVAL | OpenSSH 10's sshd-auth exits, so `ssh` to the device fails | no_new_privs is reported as set (iSH cannot enforce it); seccomp filters are run by the layer for syscalls made through libc (`ish_seccomp.c`) |
+| no seccomp; prctl PR_SET_NO_NEW_PRIVS gives EINVAL | OpenSSH 10's sshd-auth exits, so `ssh` to the device fails | the layer accepts both and enforces nothing: iSH is one user's tool, with nothing to isolate |
 | sigreturn keeps the old CF and OF | an emulated ptest or popcnt returned stale CF | the layer's handlers return through `__ish_sigreturn`, which loads the flags with popfl first |
 | one alternate signal stack per process instead of per thread | Go programs (gh, hugo) crash or hang at random: Go preempts goroutines with SIGURG, and handlers on two threads overwrite each other's frames | the login profile sets `GODEBUG=asyncpreemptoff=1`; static Go binaries such as the `go` tool can still crash on other signals |
 
