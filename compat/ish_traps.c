@@ -196,8 +196,8 @@ static FP int emulate(unsigned long *g, unsigned char (*x)[16])
 	/* size of a memory source; reading a full 16 bytes could fault */
 	int len = 16;
 	if ((op == 0x5a && !opsz) || (op == 0xe6 && rep == 0xf3) || (op == 0x12 && rep == 0xf2)) len = 8;
-	if (op == 0x38 && op3 >= 0x20 && op3 <= 0x35) /* pmovsx/zx */
-		len = (op3 & 7) == 2 || (op3 & 7) == 5 ? 2 : (op3 & 7) == 1 || (op3 & 7) == 4 ? 4 : 8;
+	if (op == 0x38 && (op3 & 0xe8) == 0x20 && (op3 & 7) <= 5) /* pmovsx/zx */
+		len = (op3 & 7) == 2 ? 2 : (op3 & 7) == 1 || (op3 & 7) == 4 ? 4 : 8;
 	if (op == 0x3a && (op3 == 0x20 || op3 == 0x22 || op3 == 0x21 || op3 == 0x0a || op3 == 0x0b))
 		len = op3 == 0x20 ? 1 : op3 == 0x0b ? 8 : 4; /* pinsrb/d, insertps, roundss/sd */
 	if ((op == 0x3a && op3 >= 0x14 && op3 <= 0x17) || op == 0xb8)
