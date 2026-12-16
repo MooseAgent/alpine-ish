@@ -26,9 +26,12 @@ musl's libc patched by the ish-compat apk trigger.
   call after the first trap (about 10x faster than a signal).
 - Cancellable syscalls skip numbers known to be missing; clock_gettime
   goes through the vDSO with a fallback for clocks iSH rejects.
-- `fix-code` rewrites, in installed binaries, the shufpd form iSH
-  executes wrongly (GCC 15 miscompiled varargs calls on the device).
-  The apk trigger runs it on every package change.
+- `fix-code` rewrites, in installed binaries, the SSE instructions iSH
+  executes wrongly without trapping (shufpd, shufps, movlhps, movhlps,
+  cmpps, cmppd): same-length rewrites in place, longer fixes as jumps to
+  a stub segment appended to the file. GCC 15 miscompiled varargs calls
+  on the device before. The apk trigger runs it on every package change;
+  it decodes only the functions around candidate bytes.
 - seccomp filters run in the layer and no_new_privs is reported as set,
   so OpenSSH 10's sshd works.
 - The layer's signal handlers restore CF and OF on return (iSH's

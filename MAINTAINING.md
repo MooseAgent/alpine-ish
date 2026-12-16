@@ -168,6 +168,16 @@ goes in through a page remap, never an in-place write.
 - The blob runs before musl sets up TLS and must not call libc or contain
   relocations. The compat Makefile fails the build if it has any. Keep
   pointer tables out of it (use offsets or strings).
+- `fix-code` is static and runs without the layer, so it must avoid
+  calls that need syscalls iSH 1.3.2 lacks (it would die with SIGSYS):
+  it uses the 32-bit utimensat and pwrite64 syscalls directly, because
+  musl's futimens and pwrite use utimensat_time64 and pwritev2.
+- After changing `fix-code` or `x86len.h`, check three things on the
+  full test image (`.cache/testimg-<version>-full.tar.gz`):
+  `fix-code --list FILE` against `objdump -d -z` instruction starts;
+  `fix-code -n -v` found counts against a full linear sweep; and the
+  Python suite run natively (in a chroot) before and after
+  `fix-code -r` over the image, which must give the same results.
 - Code in the signal handlers must not use the SSE or x87 instructions it
   emulates. `ish_traps.c` disables vectorization for that reason.
 

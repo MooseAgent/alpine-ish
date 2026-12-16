@@ -139,23 +139,80 @@ Some SSE instructions run without any error but give wrong results in
 iSH (docs/ish-bugs.md). Nothing traps, so the layer never sees them. The
 only place to fix them is the code itself, before it runs.
 
-`fix-code` (from the same package) rewrites them in installed files. The
-apk trigger runs it on every directory a package changed, on the files
-whose status changed since its last run; installing or upgrading
-ish-compat checks every binary. It decodes each executable section
-linearly, as objdump does (`x86len.h`; its instruction boundaries match
-objdump's on the 1,264 ELF files of the full test image, except inside
-data embedded in hand-written assembly). A site is rewritten only after
-a run of valid instructions and only into an instruction of the same
-length that gives the result the original gives on a real CPU, so the
-file stays correct on any x86 CPU. The new file replaces the old one by
-rename, keeping mode, owner and times.
+### Where the fix goes
 
-Rewritten now: `shufpd $1,%xmmN,%xmmN` to `pshufd $0x4e,%xmmN,%xmmN`.
-The other wrong forms (register movlhps/movhlps, some shufps masks,
-cmpps, cmppd) are 3 to 5 bytes with no same-length equivalent; they
-would need a jump to a stub in a new segment. `fix-code -n -v PATH`
-counts them.
+iSH has its own kernel-level VFS. The root filesystem is "fakefs": file
+data are ordinary files in the app's container, and modes, owners, inode
+numbers and device nodes live in a SQLite database next to them. A file
+mapping in a guest process is a host `mmap(MAP_PRIVATE)` of that file,
+so all processes share the host page cache, and iSH translates code
+lazily, page by page, in each process. iSH also has a tmpfs, but its
+files cannot be mapped. A filesystem driver of our own (an overlay that
+serves fixed bytes) would have to live in the app, so it is out of
+reach.
+
+That leaves two places:
+
+| | fix in memory at load time (in the layer) | fix the files (fix-code) |
+|---|---|---|
+| cost per process | find the file's fixes, copy-on-write every touched code page (16 KB host pages on iOS), no page sharing between processes | none |
+| cost per install | write a small index | analyse the changed files, write a few bytes per site plus a small segment |
+| static binaries, processes without the layer | not fixed | fixed |
+| `apk audit` | clean | lists the files |
+
+Fixing the files wins: the work is done once per package version
+instead of once per process start, and the fixed code is shared.
+
+### How fix-code works
+
+The apk trigger runs `fix-code` on every directory a package changed,
+on files whose status changed since its last run; installing or
+upgrading ish-compat checks every binary. fix-code is static and runs
+emulated, so the analysis is built around what is cheap in iSH:
+
+1. One pass over the code finds the byte 0F with `repne scasb`, which
+   iSH runs as a native loop (about 270 MB/s, twice a C loop). Only the
+   pairs 0F 12, 0F 16, 0F C2, 0F C6 can start a wrong instruction, and a
+   cheap check on the following bytes (register form, immediate) keeps
+   about one candidate per 100 KB of code.
+2. Only the function around a candidate is decoded, from its start
+   (from `.eh_frame_hdr` and the symbol tables), so the instruction
+   boundaries are those of a full linear sweep. On the 1,264 ELF files
+   of the full test image it finds exactly the sites a full sweep finds,
+   while decoding 1 to 6% of the code.
+3. A fix of the same length (`shufpd` swap) is written in place: 5
+   bytes. Other fixes are longer. The site becomes `jmp stub` and the
+   stub, in a new segment at the end of the file, runs the correct code
+   and jumps back. A site shorter than 5 bytes takes the following
+   instructions with it, if they are straight-line code that no branch
+   can enter: direct jumps from anywhere in the file (E9 and 0F 8x byte
+   patterns, again found with `repne scasb`), short jumps near the site,
+   and the jump tables of the function (read from the displacements of
+   its memory operands). A function with an indirect jump whose table
+   cannot be found keeps its sites unfixed.
+4. Writes are in place: the stubs, then the program header (the PT_NOTE
+   entry becomes the stub segment's PT_LOAD), then the sites. Every
+   fix gives the result the original gives on a real CPU, so any prefix
+   of these writes leaves a correct file, and the file stays correct on
+   any x86 CPU. Only a file that a running process has mapped (checked
+   in `/proc/*/maps`) is written as a new copy and renamed over the old
+   one, because the old process would see jumps to a segment it never
+   mapped.
+
+| wrong form | replacement |
+|---|---|
+| `shufpd $1,x,x` | `pshufd $0x4e,x,x` (in place) |
+| `movlhps s,d` | `unpcklpd s,d`; same register: `pshufd $0x44` |
+| `movhlps s,d` | `unpckhpd s,d; pshufd $0x4e,d,d`; same register: `pshufd $0xee` |
+| `shufps` masks iSH gets wrong | `pshufd` on d, then a `shufps` whose first two lanes stay put; same register: `pshufd` |
+| `cmppd`, `cmpps` | `cmpsd`/`cmpss` per lane, through 48 or 64 bytes of stack below %esp (moved first, so a signal cannot overwrite it) |
+
+The replacements use only instructions iSH executes correctly, and
+change no flags. On the full test image, 98.4% of the 17,636 wrong
+sites are fixed; the rest sit where no stub can go safely. Checks:
+`tests/unit/fixseq.c` compares every form with native output inside
+iSH, and running the Python suite natively before and after fixing every
+binary of the image gives identical results.
 
 `apk audit` lists rewritten files as changed; `apk fix PKG` restores
 Alpine's file, and the trigger then fixes it again.
