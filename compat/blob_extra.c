@@ -72,3 +72,22 @@ hidden void *memchr(const void *s, int c, size_t n)
 	for (; n; n--, a++) if (*a == (unsigned char)c) return (void *)a;
 	return 0;
 }
+
+/* __clock_gettime64: patch-libc points libc's exported symbol here.
+ * musl answers through iSH's vDSO, which only knows the clocks iSH's
+ * clock_gettime supports and returns EINVAL for others (BOOTTIME, the
+ * COARSE and RAW clocks, CPU-time clocks). The common case costs one
+ * extra call; a rejected clock goes to the same emulation as a failed
+ * clock_gettime64 syscall. Callers inside libc (time, gettimeofday) use
+ * CLOCK_REALTIME and are not redirected. */
+hidden long __ish_fix(long, long, long, long, long, long, long, long);
+#define NR_clock_gettime64 403
+
+int __ish_clock_gettime(int clk, void *ts)
+{
+	int (*real)(int, void *) = (int (*)(int, void *))((char *)&__ish_hdr + __ish_hdr.cgt_rel);
+	int r = real(clk, ts);
+	if (r == 0) return 0;
+	/* success leaves errno as set by the failed attempt, which POSIX allows */
+	return __ish_fix(-38, NR_clock_gettime64, clk, (long)ts, 0, 0, 0, 0) == 0 ? 0 : r;
+}

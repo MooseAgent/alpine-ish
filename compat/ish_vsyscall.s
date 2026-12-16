@@ -15,21 +15,21 @@
 __ish_vsyscall:
 	cmpl $512,%eax
 	jae 3f
-	pushl %ecx
-	call 1f
-1:	popl %ecx
-	addl $_GLOBAL_OFFSET_TABLE_+[.-1b],%ecx
-	cmpb $0,__ish_skip@GOTOFF(%ecx,%eax)
-	popl %ecx
-	je 3f
-	pushl $-38              # -ENOSYS, skip the doomed real call
-	jmp 4f
+	.byte 0x80,0xb8         # cmpb $0,__ish_skip(%eax): the address is
+.global __ish_skip_ref1        # written here by __ish_entry
+.hidden __ish_skip_ref1
+__ish_skip_ref1:
+	.long 0
+	.byte 0
+	jne 5f
 3:	pushl %eax              # save nr
 	int $128
 	cmpl $-4095,%eax
 	jae 2f
 	addl $4,%esp
 	ret
+5:	pushl $-38              # -ENOSYS, skip the doomed real call
+	jmp 4f
 2:	xchgl %eax,(%esp)       # (%esp) = r, eax = nr
 4:	pushl %ebx
 	pushl %ecx
@@ -90,8 +90,35 @@ __ish_restore_rt:
 	int $128
 .size __ish_restore_rt,.-__ish_restore_rt
 
-# Return path of musl's __syscall_cp_asm (cancellable syscalls), which
-# uses int $0x80 directly instead of %gs:16. preload.c replaces the
+# Entry of musl's cancellable syscalls (__syscall_cp_asm), which use
+# int $0x80 directly instead of %gs:16. patch-libc replaced the two loads
+# of edi and ebp before that int $0x80 with "call __ish_cp_pre; nop x3".
+# A number known to be missing skips the real call (on iSH builds that
+# raise SIGSYS for it, that saves a signal per call) and goes straight to
+# the fixup in __ish_cp_ret; anything else returns to the int $0x80,
+# which stays inside musl's __cp_begin..__cp_end cancellation range.
+.global __ish_cp_pre
+.hidden __ish_cp_pre
+.type __ish_cp_pre,@function
+__ish_cp_pre:
+	movl 48(%esp),%edi      # 44(%esp) and 48(%esp) in musl's frame
+	movl 52(%esp),%ebp
+	cmpl $512,%eax
+	jae 1f
+	.byte 0x80,0xb8         # cmpb $0,__ish_skip(%eax)
+.global __ish_skip_ref2
+.hidden __ish_skip_ref2
+__ish_skip_ref2:
+	.long 0
+	.byte 0
+	jne 2f
+1:	ret
+2:	addl $4,%esp            # back in musl's frame, as after int $0x80
+	movl $-38,%eax
+	jmp __ish_cp_ret
+.size __ish_cp_pre,.-__ish_cp_pre
+
+# Return path of musl's __syscall_cp_asm. patch-libc replaces the
 # "pop %ebp; pop %edi; pop %esi; pop %ebx; ret" right after that int $0x80
 # with a jump here. The syscall arguments are still in ebx..ebp and the
 # number is at 24(%esp); a failed call gets the same __ish_fix as the

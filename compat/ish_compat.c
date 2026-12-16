@@ -19,14 +19,16 @@
 
 hidden long __ish_raw(long, long, long, long, long, long, long);
 hidden long __ish_fix(long, long, long, long, long, long, long, long);
+hidden long __ish_sigaction(long, const void *, void *, long);
 
-/* Numbers handled here before any real call: those that returned
- * ENOSYS once and have a full emulation here, plus timer_create, which
- * iSH accepts with SIGEV_SIGNAL but then never fires. __ish_vsyscall
- * and __syscall_cp_c skip the real call for these and pass -ENOSYS. */
-hidden unsigned char __ish_skip[512] = { [219] = 1, [259] = 1 };
-/* madvise (219) is also in the list: iSH returns 0 for MADV_DONTNEED
- * without discarding anything, see emu_dontneed. */
+/* Numbers handled here before any real call: those that failed with
+ * ENOSYS (or raised SIGSYS) once and have an emulation here, and from the
+ * start: rt_sigaction (174, see __ish_sigaction), madvise (219: iSH
+ * returns 0 for MADV_DONTNEED without discarding anything, see
+ * emu_dontneed) and timer_create (259: iSH accepts SIGEV_SIGNAL but never
+ * fires it). __ish_vsyscall and __ish_cp_pre skip the real call for these
+ * and pass -ENOSYS. */
+hidden unsigned char __ish_skip[512] = { [174] = 1, [219] = 1, [259] = 1 };
 
 /* i386 syscall numbers (fixed ABI). */
 #define NR_open                 5
@@ -34,6 +36,7 @@ hidden unsigned char __ish_skip[512] = { [219] = 1, [259] = 1 };
 #define NR_close                6
 #define NR_fcntl64              221
 #define NR_madvise              219
+#define NR_rt_sigaction         174
 #define NR_mmap2                192
 #define NR_nanosleep            162
 #define NR_prctl                172
@@ -451,6 +454,8 @@ long __ish_fix(long r, long nr, long a, long b, long c, long d, long e, long f)
 			return R(nr, a, (b & ~0xf) | 1 /* SOCK_STREAM */, c, d, 0, 0);
 		return r;
 
+	case NR_rt_sigaction:
+		return __ish_sigaction(a, (void *)b, (void *)c, d);
 	case NR_madvise:
 		/* routed here first; do the real call, then fix DONTNEED */
 		if (r == -ENOSYS) r = R(nr, a, b, c, 0, 0, 0);

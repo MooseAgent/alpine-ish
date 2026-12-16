@@ -13,9 +13,12 @@
  *      takes over the PT_GNU_STACK program header (musl only reads it for
  *      a stack size hint; iSH ignores it);
  *   2. e_entry points at the blob's entry shim, which then jumps to musl;
- *   3. the 5 bytes after int $0x80 in __syscall_cp_asm jump to the blob,
- *      so failed cancellable syscalls get the same fixup as the others;
- *   4. the exported recvmsg symbol points at the blob's wrapper.
+ *   3. in __syscall_cp_asm, the 8 bytes before int $0x80 become a call
+ *      to the blob (so known-missing syscalls skip the real call) and the
+ *      5 bytes after it a jump to the blob (so failed cancellable
+ *      syscalls get the same fixup as the others);
+ *   4. the exported recvmsg and __clock_gettime64 symbols point at the
+ *      blob's wrappers.
  * Steps 3 and 4 are only done on an exact byte or name match; when musl
  * changes so that they no longer match, the patch is refused and the file
  * is left alone (stock musl keeps working, without the fixes).
@@ -110,6 +113,10 @@ static void undo(struct ish_blob_hdr *h)
 	memcpy(buf + hc.phdr_off, hc.orig_phdr, sizeof hc.orig_phdr);
 	memcpy(buf + hc.cp_off, hc.orig_cp, 5);
 	if (hc.sym_off) memcpy(buf + hc.sym_off, &hc.orig_sym_value, 4);
+	if (hc.version >= 2) {
+		memcpy(buf + hc.cp_pre_off, hc.orig_cp_pre, 8);
+		if (hc.cgt_sym_off) memcpy(buf + hc.cgt_sym_off, &hc.orig_cgt_value, 4);
+	}
 	size = hc.orig_size;
 }
 
@@ -145,8 +152,8 @@ static int patch(void)
 	if (stack < 0) return refuse("no PT_GNU_STACK header to reuse");
 	if (!cp) return refuse("__syscall_cp_asm pattern not found");
 
-	/* recvmsg in .dynsym, through the section headers */
-	uint32_t sym_off = 0, sym_value = 0;
+	/* recvmsg and __clock_gettime64 in .dynsym, through the section headers */
+	uint32_t sym_off = 0, sym_value = 0, cgt_off = 0, cgt_value = 0;
 	Elf32_Shdr *sh = (Elf32_Shdr *)(buf + eh()->e_shoff);
 	if (eh()->e_shoff && eh()->e_shoff + (size_t)eh()->e_shnum * sizeof *sh <= size) {
 		for (int i = 0; i < eh()->e_shnum; i++) {
@@ -154,15 +161,17 @@ static int patch(void)
 			Elf32_Sym *sym = (Elf32_Sym *)(buf + sh[i].sh_offset);
 			const char *str = (const char *)buf + sh[sh[i].sh_link].sh_offset;
 			size_t n = sh[i].sh_size / sizeof *sym;
-			for (size_t k = 0; k < n; k++)
-				if (sym[k].st_value && ELF32_ST_TYPE(sym[k].st_info) == STT_FUNC
-				    && !strcmp(str + sym[k].st_name, "recvmsg")) {
-					sym_off = (unsigned char *)&sym[k].st_value - buf;
-					sym_value = sym[k].st_value;
-				}
+			for (size_t k = 0; k < n; k++) {
+				if (!sym[k].st_value || ELF32_ST_TYPE(sym[k].st_info) != STT_FUNC) continue;
+				const char *name = str + sym[k].st_name;
+				uint32_t off = (unsigned char *)&sym[k].st_value - buf;
+				if (!strcmp(name, "recvmsg")) { sym_off = off; sym_value = sym[k].st_value; }
+				if (!strcmp(name, "__clock_gettime64")) { cgt_off = off; cgt_value = sym[k].st_value; }
+			}
 		}
 	}
 	if (!sym_off) return refuse("recvmsg not found in .dynsym");
+	if (!cgt_off) return refuse("__clock_gettime64 not found in .dynsym");
 
 	uint32_t off = (size + 4095) & ~4095u;
 	uint32_t va = (vend + 4095) & ~4095u;
@@ -184,6 +193,11 @@ static int patch(void)
 	memcpy(h->orig_cp, buf + h->cp_off, 5);
 	h->sym_off = sym_off;
 	h->orig_sym_value = sym_value;
+	h->cp_pre_off = cp + 20 - buf; /* the movs into edi and ebp */
+	memcpy(h->orig_cp_pre, buf + h->cp_pre_off, 8);
+	h->cgt_sym_off = cgt_off;
+	h->orig_cgt_value = cgt_value;
+	h->cgt_rel = (int32_t)(cgt_value - va);
 	snprintf(h->musl_note, sizeof h->musl_note, "blob v%d", ISH_BLOB_VERSION);
 
 	/* the jump at __cp_end */
@@ -198,8 +212,17 @@ static int patch(void)
 	buf[h->cp_off] = 0xe9;
 	memcpy(buf + h->cp_off + 1, &rel, 4);
 
+	/* call __ish_cp_pre; nop; nop; nop */
+	int32_t rel_pre = (int32_t)(va + BLOB_CP_PRE - (cp_va - 10 + 5));
+	unsigned char *pre = buf + h->cp_pre_off;
+	pre[0] = 0xe8;
+	memcpy(pre + 1, &rel_pre, 4);
+	pre[5] = pre[6] = pre[7] = 0x90;
+
 	uint32_t v = va + BLOB_RECVMSG;
 	memcpy(buf + sym_off, &v, 4);
+	v = va + BLOB_CGT;
+	memcpy(buf + cgt_off, &v, 4);
 
 	Elf32_Phdr *p = ph(stack);
 	p->p_type = PT_LOAD;
@@ -253,29 +276,50 @@ static int works(const char *path)
 	return WIFEXITED(st) && strstr(out, "musl libc") != 0;
 }
 
+/* --check reads only the headers (it runs in every login shell, see
+ * apk/ish-compat.sh): 3 if FILE carries no blob or an older one */
+static int check(const char *path)
+{
+	int fd = open(path, O_RDONLY);
+	Elf32_Ehdr e;
+	if (fd < 0 || pread(fd, &e, sizeof e, 0) != sizeof e || memcmp(e.e_ident, ELFMAG, SELFMAG)
+	    || e.e_phnum > 64)
+		die("not an ELF file");
+	Elf32_Phdr ph[64];
+	size_t n = (size_t)e.e_phnum * sizeof *ph;
+	if (pread(fd, ph, n, e.e_phoff) != (ssize_t)n) die("short read");
+	for (int i = 0; i < e.e_phnum; i++) {
+		struct ish_blob_hdr h;
+		if (ph[i].p_type != PT_LOAD || ph[i].p_filesz < sizeof h
+		    || pread(fd, &h, sizeof h, ph[i].p_offset) != sizeof h
+		    || memcmp(h.magic, ISH_BLOB_MAGIC, 8))
+			continue;
+		printf("%s: patched (blob v%u, this patch-libc v%d)\n", path, h.version, ISH_BLOB_VERSION);
+		return h.version == ISH_BLOB_VERSION ? 0 : 3;
+	}
+	printf("%s: not patched\n", path);
+	return 3;
+}
+
 int main(int argc, char **argv)
 {
-	int do_undo = 0, check = 0, verify = 1;
+	int do_undo = 0, check_only = 0, verify = 1;
 	const char *path = "/lib/ld-musl-i386.so.1";
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--undo")) do_undo = 1;
-		else if (!strcmp(argv[i], "--check")) check = 1;
+		else if (!strcmp(argv[i], "--check")) check_only = 1;
 		else if (!strcmp(argv[i], "--no-verify")) verify = 0;
 		else if (argv[i][0] == '-') die("usage: patch-libc [--undo] [--check] [--no-verify] [FILE]");
 		else path = argv[i];
 	}
 	char real[4096];
 	if (!realpath(path, real)) die(strerror(errno));
+	if (check_only) return check(real);
 	struct stat st;
 	if (stat(real, &st)) die(strerror(errno));
 	read_file(real);
 
 	struct ish_blob_hdr *h = find_blob();
-	if (check) {
-		if (!h) { printf("%s: not patched\n", real); return 3; }
-		printf("%s: patched (blob v%u, this patch-libc v%d)\n", real, h->version, ISH_BLOB_VERSION);
-		return h->version == ISH_BLOB_VERSION ? 0 : 3;
-	}
 	if (h && !do_undo && h->version == ISH_BLOB_VERSION
 	    && h->hdr_size == sizeof *h && size - ((unsigned char *)h - buf) == (size_t)(blob_bin_end - blob_bin)
 	    && !memcmp((unsigned char *)h + sizeof *h, blob_bin + sizeof *h,

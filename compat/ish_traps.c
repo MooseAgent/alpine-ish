@@ -53,7 +53,7 @@ static unsigned long tp(void)
 hidden long __ish_raw(long, long, long, long, long, long, long);
 hidden void __ish_sigill(int, siginfo_t *, void *);
 hidden void __ish_install_traps(void);
-hidden void __ish_emu_sse(void *, unsigned char (*)[16]);
+hidden void __ish_emu_sse(void *, unsigned char (*)[16], siginfo_t *);
 
 /* Code that runs in the SIGSEGV handler, or before xmm state is saved,
  * must not touch SSE registers. */
@@ -81,6 +81,49 @@ static void set_default(int sig)
 {
 	struct k_sigaction ka = { .handler = SIG_DFL };
 	R(NR_rt_sigaction, sig, &ka, 0, _NSIG/8, 0, 0);
+}
+
+/* The layer owns SIGILL, SIGSEGV and SIGSYS. A program that sets its own
+ * handler for one of them (procps, vim, Python's faulthandler, Rust's
+ * stack overflow check) would otherwise switch the emulation off.
+ * rt_sigaction for these goes to __ish_sigaction instead (rt_sigaction
+ * is in __ish_skip, so it reaches __ish_fix without a real call), which
+ * records the program's handler and leaves ours in place. Faults the
+ * layer cannot handle are passed on to the program's handler.
+ * SIGSYS is never passed on: iSH raises it where Linux returns ENOSYS. */
+static struct k_sigaction app_act[3];
+static unsigned char owned[3];
+static int slot(long sig) { return sig == SIGILL ? 0 : sig == SIGSEGV ? 1 : sig == SIGSYS ? 2 : -1; }
+
+hidden long __ish_sigaction(long sig, const struct k_sigaction *act, struct k_sigaction *old, long size)
+{
+	int i = slot(sig);
+	if (i < 0 || !owned[i]) return R(NR_rt_sigaction, sig, act, old, size, 0, 0);
+	if (size != _NSIG/8) return -EINVAL;
+	struct k_sigaction prev = app_act[i];
+	if (act) app_act[i] = *act;
+	if (old) *old = prev;
+	return 0;
+}
+
+/* a fault the layer does not handle: do what the program asked for */
+static void forward(int sig, siginfo_t *si, void *ctx)
+{
+	int i = slot(sig);
+	struct k_sigaction a = app_act[i];
+	void (*h)(int) = a.handler;
+	if (h == SIG_DFL || h == SIG_IGN) {
+		/* default action (a synchronous fault is never ignored):
+		 * give the signal back to the kernel and fault again */
+		owned[i] = 0;
+		set_default(sig);
+		return;
+	}
+	if (a.flags & SA_RESETHAND) app_act[i].handler = SIG_DFL;
+	if (a.flags & SA_SIGINFO)
+		((void (*)(int, siginfo_t *, void *))(void (*)(void))h)(sig, si, ctx);
+	else
+		h(sig);
 }
 
 #pragma GCC pop_options
@@ -520,13 +563,28 @@ static int x87_emulate(unsigned long *g)
 }
 
 static int fix_rep_prefix(unsigned long *g);
+static void translate_site(unsigned char *ip, unsigned n);
 
-void __ish_emu_sse(void *ctx, unsigned char (*x)[16])
+void __ish_emu_sse(void *ctx, unsigned char (*x)[16], siginfo_t *si)
 {
-	if (fix_rep_prefix(gregs(ctx)) == 0) return;
-	if (x87_emulate(gregs(ctx)) == 0) return;
-	if (emulate(gregs(ctx), x) < 0)
-		set_default(SIGILL);
+	unsigned long *g = gregs(ctx);
+	unsigned char *ip = (unsigned char *)g[G_EIP];
+	if (fix_rep_prefix(g) == 0) return;
+	if (x87_emulate(g) == 0) return;
+	if (emulate(g, x) < 0) {
+		forward(SIGILL, si, ctx);
+		return;
+	}
+	/* most emulated instructions sit in loops: from the second time on,
+	 * run them through __ish_xlat_thunk instead of a signal */
+	translate_site(ip, (unsigned)((unsigned char *)g[G_EIP] - ip));
+}
+
+/* called by __ish_xlat_thunk with g[G_EIP] pointing at the copy of the
+ * instruction; it was emulated once already, so this cannot fail */
+hidden void __ish_xlat_emulate(unsigned long *g, unsigned char (*x)[16])
+{
+	emulate(g, x);
 }
 
 #pragma GCC push_options
@@ -636,6 +694,56 @@ static int replace_code(unsigned long page, unsigned long len, int prot)
 	return -1;
 }
 
+/* ---------- translation of emulated instructions ----------
+ * An instruction of at least 5 bytes is replaced by "jmp stub" plus nops.
+ * The stub (15 bytes) and a copy of the instruction live in a pool of
+ * fresh pages, which iSH has never translated. Shorter instructions
+ * cannot hold the jump without overwriting the next instruction, which
+ * might be a branch target, so they stay on the signal path. */
+hidden void __ish_xlat_thunk(void);
+#define POOL_SIZE 65536
+#define SITE_SIZE 32
+static unsigned char *pool;
+static unsigned pool_used;
+
+static void translate_site(unsigned char *ip, unsigned n)
+{
+	if (n < 5 || n > 15) return;
+	while (__sync_lock_test_and_set(&code_lock, 1)) R(NR_sched_yield, 0, 0, 0, 0, 0, 0);
+	if (ip[0] == 0xe9) goto out; /* another thread translated it */
+	if (!pool || pool_used + SITE_SIZE > POOL_SIZE) {
+		long m = R(NR_mmap2, 0, POOL_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
+		           0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
+		if ((unsigned long)m > -4096UL) goto out;
+		pool = (unsigned char *)m;
+		pool_used = 0;
+	}
+	unsigned char *st = pool + pool_used, *copy = st + 16;
+	for (unsigned i = 0; i < n; i++) copy[i] = ip[i];
+	unsigned long next = (unsigned long)ip + n;
+	st[0] = 0x68; /* push $next */
+	for (int i = 0; i < 4; i++) st[1 + i] = next >> (8 * i);
+	st[5] = 0x68; /* push $copy */
+	for (int i = 0; i < 4; i++) st[6 + i] = (unsigned long)copy >> (8 * i);
+	long rel = (long)__ish_xlat_thunk - (long)(st + 15);
+	st[10] = 0xe9; /* jmp __ish_xlat_thunk */
+	for (int i = 0; i < 4; i++) st[11 + i] = rel >> (8 * i);
+
+	unsigned long page = (unsigned long)ip & -4096UL;
+	unsigned long len = ((unsigned long)ip + n - page + 4095) & -4096UL;
+	int prot = prot_of((unsigned long)ip);
+	if (prot < 0) prot = PROT_READ | PROT_EXEC;
+	for (unsigned long i = 0; i < len; i++) code_buf[i] = ((unsigned char *)page)[i];
+	unsigned char *at = code_buf + ((unsigned long)ip - page);
+	rel = (long)st - (long)(ip + 5);
+	at[0] = 0xe9;
+	for (int i = 0; i < 4; i++) at[1 + i] = rel >> (8 * i);
+	for (unsigned i = 5; i < n; i++) at[i] = 0x90;
+	if (replace_code(page, len, prot) == 0) pool_used += SITE_SIZE;
+out:
+	__sync_lock_release(&code_lock);
+}
+
 /* ---------- SIGILL: rep prefix on a non-string instruction ----------
  * x86 ignores rep/repne in front of instructions other than the string
  * ones, and some hand-written code uses them as padding or branch hints
@@ -689,7 +797,7 @@ static void ish_sigsegv(int sig, siginfo_t *si, void *ctx)
 	/* a gs-relative TLS access that lost its segment base lands just
 	 * below 4 GiB, where nothing is mapped */
 	if (gs < 0 || os < 0 || addr < 0xffff0000UL) {
-		set_default(SIGSEGV);
+		forward(SIGSEGV, si, ctx);
 		return;
 	}
 	if (gs > os) return; /* already reordered (by another thread): retry */
@@ -713,7 +821,7 @@ static void ish_sigsegv(int sig, siginfo_t *si, void *ctx)
 	for (int i = 0; i < n; i++) code_buf[(unsigned long)ip - page + i] = fixed[i];
 	int ok = replace_code(page, len, prot) == 0;
 	__sync_lock_release(&code_lock);
-	if (!ok) set_default(SIGSEGV);
+	if (!ok) forward(SIGSEGV, si, ctx);
 }
 
 /* ---------- installation ---------- */
@@ -725,12 +833,30 @@ static void install(int sig, void (*h)(int, siginfo_t *, void *))
 		.flags = SA_SIGINFO | SA_RESTORER,
 		.restorer = __ish_restore_rt,
 	};
-	if (R(NR_rt_sigaction, sig, 0, &old, _NSIG/8, 0, 0) == 0 && old.handler == SIG_DFL)
-		R(NR_rt_sigaction, sig, &ka, 0, _NSIG/8, 0, 0);
+	int i = slot(sig);
+	if (R(NR_rt_sigaction, sig, 0, &old, _NSIG/8, 0, 0) == 0 && old.handler == SIG_DFL
+	    && R(NR_rt_sigaction, sig, &ka, 0, _NSIG/8, 0, 0) == 0) {
+		owned[i] = 1;
+		app_act[i] = old;
+	}
+}
+
+/* SIGSYS: the syscall in eax does not exist in this iSH. Emulate it like
+ * a call that returned ENOSYS; __ish_fix also marks it so later calls
+ * through %gs:16 skip the real syscall (and the signal). */
+hidden long __ish_fix(long, long, long, long, long, long, long, long);
+hidden void __ish_sigsys(int, siginfo_t *, void *);
+
+hidden void __ish_emu_sys(void *ctx, unsigned char (*x)[16])
+{
+	unsigned long *g = gregs(ctx);
+	g[G_EAX] = __ish_fix(-ENOSYS, g[G_EAX], g[G_EBX], g[G_ECX], g[G_EDX],
+	                     g[G_ESI], g[G_EDI], g[G_EBP]);
 }
 
 void __ish_install_traps(void)
 {
+	install(SIGSYS, __ish_sigsys);
 	install(SIGILL, __ish_sigill);
 	install(SIGSEGV, ish_sigsegv);
 }

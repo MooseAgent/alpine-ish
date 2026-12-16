@@ -24,8 +24,10 @@ blob_syms.h: blob.elf
 	  nm $< | awk '$$3 == "__ish_entry" { print "#define BLOB_ENTRY 0x" $$1 } \
 	               $$3 == "__ish_cp_ret" { print "#define BLOB_CP_RET 0x" $$1 } \
 	               $$3 == "__ish_recvmsg" { print "#define BLOB_RECVMSG 0x" $$1 } \
+	               $$3 == "__ish_cp_pre" { print "#define BLOB_CP_PRE 0x" $$1 } \
+	               $$3 == "__ish_clock_gettime" { print "#define BLOB_CGT 0x" $$1 } \
 	               $$3 == "__ish_blob_end" { print "#define BLOB_MEMSZ 0x" $$1 }'; } > $@
-	@test $$(grep -c define $@) = 4 || { cat $@; echo "blob symbols missing"; exit 1; }
+	@test $$(grep -c define $@) = 6 || { cat $@; echo "blob symbols missing"; exit 1; }
 
 blob_data.o: blob.bin
 	printf '.section .rodata\n.global blob_bin, blob_bin_end\n.balign 16\nblob_bin:\n.incbin "blob.bin"\nblob_bin_end:\n.section .note.GNU-stack,"",@progbits\n' > blob_data.s
