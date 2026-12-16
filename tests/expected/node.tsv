@@ -1,13 +1,13 @@
 # name<TAB>PASS|FAIL|FLAKY<TAB>note. Update with scripts/update-baseline.sh after a reviewed run.
 node version	PASS	Node.js crashes in iSH
-node hello	FAIL	Node.js crashes in iSH
-node alloc 300k objects	FAIL	Node.js crashes in iSH
-node timers/promises	FAIL	Node.js crashes in iSH
-node fs/crypto/zlib	FAIL	Node.js crashes in iSH
-node child_process	FAIL	Node.js crashes in iSH
-node http server+fetch	FAIL	Node.js crashes in iSH
-node https fetch	FAIL	Node.js crashes in iSH
-node worker_threads	FAIL	Node.js crashes in iSH
-npm version	FAIL	Node.js crashes in iSH
-npm install pure-JS libs	FAIL	Node.js crashes in iSH
-express app	FAIL	Node.js crashes in iSH
+node hello	PASS	Node.js crashes in iSH
+node alloc 300k objects	PASS	Node.js crashes in iSH
+node timers/promises	PASS	Node.js crashes in iSH
+node fs/crypto/zlib	PASS	Node.js crashes in iSH
+node child_process	PASS	Node.js crashes in iSH
+node http server+fetch	PASS	about 3 minutes in iSH (V8 under the emulator)
+node https fetch	FLAKY	slow TLS in iSH; a proxy may drop the tunnel first
+node worker_threads	PASS	Node.js crashes in iSH
+npm version	PASS	Node.js crashes in iSH
+npm install pure-JS libs	FAIL	V8 aborts (Check failed) in iSH
+express app	FAIL	npm fails in iSH

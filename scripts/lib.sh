@@ -81,7 +81,8 @@ label_image() {
 	echo "$f"
 }
 
-# Create the device nodes the iSH app creates at boot (app/AppDelegate.m).
+# Create the device nodes, and /etc/resolv.conf, that the iSH app creates
+# at boot (app/AppDelegate.m).
 # The Linux command-line build of the App Store iSH (build 494) does not,
 # and without them /dev/null becomes a regular file and ptys are missing.
 #   ish_prepare_rootfs ROOTFS
@@ -95,4 +96,8 @@ ish_prepare_rootfs() {
 		mkdev /dev/null 1 3; mkdev /dev/zero 1 5; mkdev /dev/full 1 7
 		mkdev /dev/random 1 8; mkdev /dev/urandom 1 9
 		mkdir -p /dev/pts /dev/shm; chmod 1777 /dev/shm' </dev/null
+	# the app also writes /etc/resolv.conf from the phone's DNS settings
+	if [ -r /etc/resolv.conf ]; then
+		"$ROOT/scripts/ish-run.sh" "$1" /dev/null /bin/sh -c 'cat > /etc/resolv.conf' < /etc/resolv.conf
+	fi
 }

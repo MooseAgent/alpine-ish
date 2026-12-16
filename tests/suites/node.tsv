@@ -6,7 +6,7 @@ node timers/promises	full	done	node -e 'setTimeout(()=>Promise.resolve().then(()
 node fs/crypto/zlib	full	ok	node -e 'const fs=require("fs"),c=require("crypto"),z=require("zlib");fs.writeFileSync("n.txt","x".repeat(1e5));const b=z.gunzipSync(z.gzipSync(fs.readFileSync("n.txt")));if(b.length!==1e5)throw 1;c.createHash("sha256").update(b).digest("hex");console.log("ok")'
 node child_process	full	cp-ok	node -e 'require("child_process").exec("echo cp-ok",(e,o)=>process.stdout.write(o))'
 node http server+fetch	full	200	node -e 'const h=require("http");const s=h.createServer((q,r)=>r.end("hi")).listen(0,async()=>{const r=await fetch("http://127.0.0.1:"+s.address().port);console.log(r.status);s.close()})'
-node https fetch	full	200	node -e 'fetch("https://dl-cdn.alpinelinux.org/alpine/").then(r=>console.log(r.status))'
+node https fetch	full	200	NODE_USE_ENV_PROXY=1 NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt node -e 'fetch("https://dl-cdn.alpinelinux.org/alpine/").then(r=>console.log(r.status))'
 node worker_threads	full	w-ok	node -e 'const {Worker}=require("worker_threads");new Worker("require(\"worker_threads\").parentPort.postMessage(\"w-ok\")",{eval:true}).on("message",m=>console.log(m))'
 npm version	full	.	npm --version
 npm install pure-JS libs	full	npm-ok	rm -rf np && mkdir np && cd np && npm init -y >/dev/null && npm install --no-audit --no-fund lodash express dayjs >/dev/null && node -e 'const _=require("lodash"),d=require("dayjs");require("express");console.log("npm-ok",_.chunk([1,2,3],2).length,d("2024-01-01").year())'

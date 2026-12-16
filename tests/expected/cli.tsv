@@ -44,7 +44,7 @@ vim ex-mode	PASS
 neovim lua	PASS	
 nano	PASS	
 tmux session	PASS	
-screen	FAIL	
+screen	PASS	
 man	PASS	
 gcc C (pthreads)	PASS	
 gcc varargs codegen	FAIL	gcc miscompiles varargs calls inside iSH

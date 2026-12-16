@@ -3,7 +3,9 @@
 # test so a hang or crash cannot stall the rest.
 #   ISH=... scripts/run-suite.sh ROOTFS SUITE.tsv TIER RESULT.tsv KLOGDIR
 # SUITE lines: name<TAB>tier<TAB>expected-output-substring<TAB>command
-# tier is "smoke" or "full"; TIER=full runs both. Each test starts in an
+# tier is "smoke" or "full"; TIER=full runs both. Output goes through a
+# pipe inside iSH: the Linux build passes the host's stdout straight
+# through, and some programs (Node's console.log) write nothing to it. Each test starts in an
 # empty /root/t. RESULT lines: PASS|FAIL|NA<TAB>name<TAB>rc<TAB>seconds<TAB>output tail
 . "$(dirname "$0")/lib.sh"
 set +e   # a test that kills iSH must not stop the suite
@@ -19,7 +21,7 @@ while IFS= read -r line; do
 	n=$((n + 1))
 	t0=$(date +%s)
 	out=$(timeout -k 5 "$TIMEOUT" "$ROOT/scripts/ish-run.sh" "$r" "$kdir/$n.log" /bin/sh -c \
-		"rm -rf /root/t; mkdir -p /root/t && cd /root/t && (sh -c \"\$1\"); printf '\n__RC=%s\n' \$?" _ "$cmd" 2>&1 </dev/null)
+		"rm -rf /root/t; mkdir -p /root/t && cd /root/t && { sh -c \"\$1\"; printf '\n__RC=%s\n' \$?; } 2>&1 | cat" _ "$cmd" 2>&1 </dev/null)
 	hrc=$?
 	t1=$(date +%s)
 	echo "$name" > "$kdir/$n.name"
