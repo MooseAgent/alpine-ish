@@ -19,7 +19,7 @@ for d in "$@"; do
 				-e 's/^[0-9]+\(([^)]*)\) (.*)$/\2\t\1/' -e 's/^[0-9]+ //' |
 			sort -u | awk -F'\t' -v n="$name" '{ print $1 "\t" ($2 == "" ? n : n " (" $2 ")") }'
 	done
-done | awk -F'\t' -v handled="$handled" -v names="$ROOT/tests/i386-syscalls.tsv" '
+done | awk -F'\t' -v handled="$handled" -v names="$ROOT/compat/apk/i386-syscalls.tsv" '
 	BEGIN {
 		while ((getline l < names) > 0) { split(l, a, "\t"); sc[a[1]] = a[2] }
 		split(handled, h, " "); for (i in h) layer[h[i]] = 1

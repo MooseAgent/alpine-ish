@@ -24,7 +24,7 @@ export PACKAGER="ish-alpine <root@localhost>"
 abuild-keygen -a -n >/dev/null 2>&1
 cp "$HOME"/.config/abuild/*.rsa.pub /etc/apk/keys/
 rm -rf "$WORK" && mkdir -p "$WORK/apk"
-cp /src/compat/apk/* /src/tests/i386-syscalls.tsv "$WORK/apk/"
+cp /src/compat/apk/* "$WORK/apk/"
 mkdir "$WORK/apk/src-compat"
 ( cd /src/compat && cp Makefile blob.ld ./*.c ./*.h ./*.s "$WORK/apk/src-compat/" )
 sed -i "s/@VERSION@/$COMPAT_VERSION/; s|@REPO@|${REPO_SLUG:-}|" "$WORK/apk/APKBUILD"
