@@ -13,7 +13,7 @@ docker run "${args[@]}" -v "$dir:/w" "$(builder_image "$version")" sh -ec '
 	cd /w
 	for c in *.c; do
 		t=${c%.c}
-		case $t in sseops|sse3) f=-mssse3 ;; sse41) f="-msse4.1 -mpopcnt" ;; *) f= ;; esac
+		case $t in sseops|sse3) f=-mssse3 ;; sse41) f="-msse4.1 -mpopcnt" ;; *) f=-msse2 ;; esac
 		gcc -O1 $f -o $t.bin $c -lpthread -lm
 		./$t.bin > $t.native 2>&1 || true
 	done'

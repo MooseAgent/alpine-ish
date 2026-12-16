@@ -1,0 +1,8 @@
+# Package names in tests/packages-*.txt that are spelled differently on
+# older Alpine branches: current name<TAB>older name. Used by
+# scripts/resolve-packages.sh when testing older images (the stock iSH
+# baseline). The first name that exists on the branch is installed.
+openssh-client-default	openssh-client
+procps-ng	procps
+yq-go	yq
+7zip	p7zip

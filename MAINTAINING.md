@@ -38,6 +38,22 @@ Behind a TLS-intercepting proxy, set `HTTPS_PROXY` and point
 `EXTRA_CA_CERT` at the proxy's CA bundle; the scripts pass both into the
 containers and into iSH.
 
+## Comparing with another image
+
+`scripts/build-image.sh --stock 3.14.10` builds the old iSH default
+(Alpine 3.14) without ish-compat into `out/3.14.10-stock/`. Test it like
+any other image, then compare test by test:
+
+```
+scripts/test.sh full 3.14.10-stock && scripts/sweep.sh 3.14.10-stock
+scripts/compare-images.sh 3.14.10-stock 3.25.0 > comparison.md   # see docs/comparison-3.14.md
+```
+
+Older branches lack some test packages. `scripts/resolve-packages.sh`
+maps renamed ones (`tests/package-renames.tsv`) and skips the rest, and
+tests that need a missing program or Python module are reported as NA
+(not installable) rather than as failures.
+
 ## Reading a test run
 
 `out/<version>/report/summary.md` has the counts, the changes against the

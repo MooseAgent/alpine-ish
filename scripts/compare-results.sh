@@ -11,6 +11,7 @@ awk -F'\t' '
 	{
 		name = $2; got = $1; want = (name in base) ? base[name] : "NEW"
 		if (want == "PASS" && got == "FAIL") { printf "REGRESSION  %s (rc %s): %s\n", name, $3, $5; bad++ }
+		else if (want == "PASS" && got == "NA") { printf "UNAVAILABLE %s: %s\n", name, $5; bad++ }
 		else if (want == "FAIL" && got == "PASS") printf "FIXED       %s\n", name
 		else if (want == "NEW") printf "NEW         %s: %s\n", name, got
 		else if (want == "FLAKY") printf "FLAKY       %s: %s\n", name, got

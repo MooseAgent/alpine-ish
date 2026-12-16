@@ -42,8 +42,10 @@ in place. `apk del ish-compat` restores Alpine's libc byte for byte.
 
 Some failures come from iSH itself and need a fixed iSH build, not a
 different image. The main ones are: `cmpps`, `movlhps`/`movhlps` and
-some `shufps` masks compute wrong results without any error (numpy's
-FFT is wrong), Node.js crashes, OpenSSH 10's `sshd` needs seccomp
+some `shufps` masks compute wrong results without any error. numpy's
+FFT is wrong, and the GCC 15 in this image can miscompile code when
+it runs inside iSH (GCC 10 on the old Alpine 3.14 image does not). Node.js
+crashes, OpenSSH 10's `sshd` needs seccomp
 (use `dropbear` instead), and `/proc/loadavg` is missing. See
 [docs/ish-bugs.md](docs/ish-bugs.md). Patches for some of these are in
 `ish-patches/upstream/` for anyone who builds iSH themselves.

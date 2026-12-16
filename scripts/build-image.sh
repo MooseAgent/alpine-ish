@@ -6,6 +6,11 @@
 # Needs Docker. Optional environment: HTTPS_PROXY, EXTRA_CA_CERT.
 . "$(dirname "$0")/lib.sh"
 
+# --stock: the comparison baseline, the same rootfs without ish-compat,
+# written to out/<version>-stock/ (used for the old iSH default, 3.14)
+STOCK=
+if [ "${1:-}" = --stock ]; then STOCK=1; shift; fi
+NAME=$IMAGE_NAME; [ -z "$STOCK" ] || NAME=alpine-stock
 arg=${1:-latest}
 case $arg in
 [0-9]*.[0-9]*.[0-9]*) VERSION=$arg ;;
@@ -13,7 +18,7 @@ case $arg in
 esac
 [ -n "$VERSION" ] || die "cannot resolve Alpine version for '$arg'"
 BRANCH="v$(echo "$VERSION" | cut -d. -f1,2)"
-DEST="$OUT/$VERSION"
+DEST="$OUT/$VERSION${STOCK:+-stock}"
 log "Alpine $VERSION ($BRANCH) -> $DEST"
 
 TAR=$(fetch_minirootfs "$VERSION")
@@ -29,7 +34,7 @@ mkdir -p "$DEST"
 
 mapfile -t args < <(docker_args)
 docker run "${args[@]}" \
-	-e ALPINE_BRANCH="$BRANCH" -e IMAGE_NAME="$IMAGE_NAME" \
+	-e ALPINE_BRANCH="$BRANCH" -e IMAGE_NAME="$NAME" -e STOCK="$STOCK" \
 	-e COMPAT_VERSION="$COMPAT_VERSION" -e REPO_SLUG="${REPO_SLUG:-}" \
 	-v "$SRC:/src:ro" -v "$DEST:/out" \
 	"$IMAGE" linux32 sh ${BUILD_TRACE:+-x} /src/container-build.sh

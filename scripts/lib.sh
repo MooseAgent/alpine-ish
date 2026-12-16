@@ -69,3 +69,14 @@ docker_args() {
 
 # GitHub release tag of an image: Alpine version + ish-compat version
 release_tag() { echo "v$1-compat$COMPAT_VERSION"; }
+
+# An output label is an Alpine version, optionally with a suffix for a
+# variant image: 3.25.0, or 3.14.10-stock for the stock iSH baseline.
+label_version() { echo "${1%%-*}"; }
+# the image tarball under out/LABEL
+label_image() {
+	local f
+	f=$(ls "$OUT/$1"/*-x86.tar.gz 2>/dev/null | head -n1)
+	[ -n "$f" ] || die "no image in $OUT/$1; run scripts/build-image.sh"
+	echo "$f"
+}

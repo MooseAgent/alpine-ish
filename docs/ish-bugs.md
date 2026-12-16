@@ -33,7 +33,7 @@ Found while testing Alpine 3.25 against iSH commit `35bf43d1` (Dec 2026).
 | translated code is not invalidated when it is overwritten in place | JITs and self-modifying code see old code | open; the layer maps patched pages instead |
 | no seccomp | OpenSSH 10 `sshd` exits; use dropbear | open |
 | Node.js 18 to 26 crash at startup | node, npm unusable | open, not diagnosed |
-| GCC miscompiles calls with varargs when run inside iSH | C extensions built on the device crash | open; also reproduced with iSH's arm64 JIT backend (run under qemu-aarch64), so it affects the iOS app |
+| GCC 15 miscompiles calls with varargs when run inside iSH | C code compiled on the device can be wrong (likely also why the pip C-extension test fails) | iSH patch 0002: the miscompile comes from the SSE bugs above hitting GCC's own code; with the patch GCC 15 is correct. GCC 10 (Alpine 3.14) is not affected |
 | no /proc/loadavg | procps `uptime`, psutil | open |
 | sigtimedwait does not return pending signals | rare | open |
 | FPU and SSE state not saved across signal handlers | handlers that use floats corrupt the interrupted code | open; the layer's own handler saves xmm0-7 |

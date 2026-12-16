@@ -2,8 +2,8 @@
 # Write out/VERSION/report/sweep.md from sweep-native.tsv and sweep-ish.tsv.
 #   scripts/sweep-report.sh VERSION
 . "$(dirname "$0")/lib.sh"
-version=$1
-REP="$OUT/$version/report"
+label=$1
+REP="$OUT/$label/report"
 # exit status: 124/137 hang (killed), >128 other signal, else plain exit code
 awk -F'\t' '
 	function kind(rc) { return rc == 137 || rc == 124 ? "hang" : rc > 128 && rc < 160 ? "signal " rc - 128 : rc == 0 ? "ok" : "exit " rc }
@@ -14,7 +14,7 @@ awk -F'\t' '
 ' "$REP/sweep-native.tsv" "$REP/sweep-ish.tsv" 2> "$REP/sweep-diff.md" > "$REP/sweep-summary.txt"
 mkdir -p "$REP/klog-sweep" && cp "$REP/sweep.klog" "$REP/klog-sweep/1.log" && echo sweep > "$REP/klog-sweep/1.name"
 {
-	echo "# Launch sweep: $IMAGE_NAME $version"
+	echo "# Launch sweep: $label"
 	echo
 	cat "$REP/sweep-summary.txt"
 	echo

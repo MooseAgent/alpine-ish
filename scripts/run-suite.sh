@@ -4,7 +4,7 @@
 #   ISH=... scripts/run-suite.sh ROOTFS SUITE.tsv TIER RESULT.tsv KLOGDIR
 # SUITE lines: name<TAB>tier<TAB>expected-output-substring<TAB>command
 # tier is "smoke" or "full"; TIER=full runs both. Each test starts in an
-# empty /root/t. RESULT lines: PASS|FAIL<TAB>name<TAB>rc<TAB>seconds<TAB>output tail
+# empty /root/t. RESULT lines: PASS|FAIL|NA<TAB>name<TAB>rc<TAB>seconds<TAB>output tail
 . "$(dirname "$0")/lib.sh"
 set +e   # a test that kills iSH must not stop the suite
 r=$1 suite=$2 tier=$3 result=$4 kdir=$5
@@ -29,6 +29,11 @@ while IFS= read -r line; do
 	res=PASS
 	[[ $rc != 0 ]] && res=FAIL
 	[[ -n $want ]] && ! grep -qF -- "$want" <<<"$out" && res=FAIL
+	# NA: the program or Python module is not installed (older images
+	# lack some packages; see scripts/resolve-packages.sh)
+	if [[ $res = FAIL ]] && { [[ $rc = 127 ]] || grep -qE "ModuleNotFoundError|No module named" <<<"$out"; }; then
+		res=NA
+	fi
 	printf '%s\t%s\t%s\t%s\t%s\n' "$res" "$name" "$rc" "$((t1 - t0))" \
 		"$(printf %s "$out" | tr '\n\t' '  ' | tail -c 200)" | tee -a "$result" | cut -c1-120 >&2
 done < "$suite"
