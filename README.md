@@ -9,7 +9,9 @@ package repository, and `apk upgrade` works as on any Alpine system.
 
 1. Download `alpine-ish-<version>-x86.tar.gz` from the
    [latest release](https://github.com/MooseAgent/alpine-ish/releases/latest)
-   and check it against the `.sha256` file.
+   and check it against the `.sha256` file, or with
+   `gh release verify-asset <tag> <file>`. Development builds of every
+   change are listed as pre-releases on the releases page.
 2. In iSH, open Settings, then Filesystems, import the tarball and boot
    from it. This needs an iSH version with filesystem import.
 3. Use it like Alpine: `apk update && apk upgrade`, `apk add ...`.

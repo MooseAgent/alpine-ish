@@ -10,16 +10,65 @@ re-tests every week against the current Alpine packages.
 `.github/workflows/build.yml` runs on GitHub-hosted Ubuntu runners
 (Docker runs the i386 Alpine containers natively).
 
-- Daily, `scripts/check-upstream.sh` lists Alpine versions with no release
-  for the current `COMPAT_VERSION`. For each one CI builds the image, runs
-  the full tests and the launch sweep, and publishes a GitHub release
-  tagged `v<alpine>-compat<compat>`.
+- Each push to main (that touches the build) builds the image, runs the
+  smoke tests and publishes a dev release.
+- Daily, `scripts/check-upstream.sh` checks whether the newest release
+  has an image of Alpine's newest point release. If not, CI builds it,
+  runs the full tests and the launch sweep, and publishes a dev release.
+- Pushing a tag `vX.Y.Z` builds, runs the full tests and the sweep, and
+  publishes the stable release.
 - Weekly, CI rebuilds and re-tests the newest version without releasing.
   Alpine packages change every day, so this is how a package that stopped
   working in iSH gets noticed. A regression fails the run.
-- Pull requests and pushes build and run the smoke tests.
+- Pull requests build and run the smoke tests.
 
 No secrets are needed: the release uses the workflow's own token.
+
+## Releases
+
+`COMPAT_VERSION` in `config.env` is the version of the project.
+
+| kind | tag | made by |
+|---|---|---|
+| dev (pre-release) | `vX.Y.Z-dev-YYYY-MM-DD-SHA7` (UTC date, commit) | push to main, daily Alpine check |
+| stable | `vX.Y.Z` | pushing that tag |
+
+One release holds the image of every Alpine version built:
+`alpine-ish-<alpine>-x86.tar.gz` with its `.sha256`, the manifest, the
+test reports and the `ish-compat` apk.
+
+The repository has immutable releases enabled. Once a release is
+published, its assets cannot change and its tag cannot move or be
+deleted. A tag name used by an immutable release can never be used
+again, even after the release is deleted. So the release job
+(`scripts/publish-release.sh`) runs only after every build passed,
+one at a time, and:
+
+1. creates a draft (a draft has no tag yet),
+2. uploads every asset,
+3. checks the digest GitHub reports for each asset against the local
+   file,
+4. publishes, which creates the tag on the built commit and locks it,
+5. runs `gh release verify` and `gh release verify-asset` against the
+   attestation GitHub makes for an immutable release.
+
+A failed run deletes its draft. Re-running a run whose release is
+already published does nothing; a second dev release of the same commit
+on the same day is skipped for the same reason.
+
+To make a stable release:
+
+1. Set `COMPAT_VERSION` to the version and change its `CHANGELOG.md`
+   heading from `(unreleased)` to the date. CI refuses a tag that does
+   not match either.
+2. `git tag vX.Y.Z && git push origin vX.Y.Z`.
+3. If CI fails, nothing was published: delete the tag, fix, tag again.
+4. Bump `COMPAT_VERSION` to the next version and add an `(unreleased)`
+   section. Until then CI makes no dev releases, since they would sort
+   before the stable release they follow.
+
+Users can check a download with
+`gh release verify-asset vX.Y.Z alpine-ish-<alpine>-x86.tar.gz`.
 
 ## Local use
 
@@ -111,7 +160,7 @@ goes in through a page remap, never an in-place write.
 ## Changing the layer
 
 - Bump `COMPAT_VERSION` in `config.env` for every change under `compat/`,
-  and add a line to `CHANGELOG.md`. The daily job then releases new images.
+  and add a line to `CHANGELOG.md`. The push then makes a dev release.
 - Bump `ISH_BLOB_VERSION` in `compat/ish_blob.h` when the header layout
   changes. `patch-libc` undoes an older layer before applying its own,
   using the header the older one wrote, so keep the fields it needs for

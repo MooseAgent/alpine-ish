@@ -1,7 +1,7 @@
 # Changelog
 
-Versions of the ish-compat layer (`COMPAT_VERSION`). Image releases are
-tagged `v<alpine version>-compat<compat version>`.
+Versions of the project (`COMPAT_VERSION`), released as tag `vX.Y.Z`.
+Development builds are pre-releases tagged `vX.Y.Z-dev-YYYY-MM-DD-SHA7`.
 
 ## 1.0.0 (unreleased)
 

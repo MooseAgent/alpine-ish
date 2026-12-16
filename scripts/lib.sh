@@ -67,8 +67,15 @@ docker_args() {
 	fi
 }
 
-# GitHub release tag of an image: Alpine version + ish-compat version
-release_tag() { echo "v$1-compat$COMPAT_VERSION"; }
+# GitHub release tag: vX.Y.Z (COMPAT_VERSION) for stable releases,
+# vX.Y.Z-dev-YYYY-MM-DD-SHA7 (UTC date, commit) for development builds
+release_tag() {
+	case $1 in
+	stable) echo "v$COMPAT_VERSION" ;;
+	dev) echo "v$COMPAT_VERSION-dev-$(date -u +%F)-$(printf %.7s "${GITHUB_SHA:-$(git -C "$ROOT" rev-parse HEAD)}")" ;;
+	*) die "release_tag: dev or stable" ;;
+	esac
+}
 
 # An output label is an Alpine version, optionally with a suffix for a
 # variant image: 3.25.0, or 3.14.10-stock for the stock iSH baseline.

@@ -1,10 +1,15 @@
 # Builds, tests and releases the image.
-#  - daily: build when Alpine has a new point release (or COMPAT_VERSION
-#    changed); full tests + launch sweep before releasing
-#  - weekly: re-test the newest release against today's Alpine packages,
-#    to catch packages that stopped working in iSH (fails the run), on the
-#    App Store iSH and on the newest upstream iSH
-#  - pull requests and pushes: build and smoke-test, no release
+#  - push to main: build, smoke tests, dev release
+#    vX.Y.Z-dev-YYYY-MM-DD-SHA7 (pre-release; X.Y.Z is COMPAT_VERSION)
+#  - daily: if Alpine made a point release the newest release lacks,
+#    build, full tests + launch sweep, dev release
+#  - tag vX.Y.Z pushed: full tests + launch sweep, stable release vX.Y.Z;
+#    the tag must equal COMPAT_VERSION and CHANGELOG.md must date it
+#  - weekly: re-test against today's Alpine packages on the App Store iSH
+#    and the newest upstream iSH, no release
+#  - pull requests: build and smoke-test
+# Releases are immutable: scripts/publish-release.sh drafts, uploads,
+# checks digests, then publishes, in one job after every build passed.
 name: build
 on:
   schedule:
@@ -13,16 +18,18 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: "Build even if a release exists"
+        description: "Dev release even if the newest release has this Alpine version"
         type: boolean
         default: false
   push:
     branches: [main]
-    paths: ["compat/**", "scripts/**", "tests/**", "config.env", "ish-patches/**"]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+    # not applied to tag pushes
+    paths: ["compat/**", "scripts/**", "tests/**", "config.env", "ish-patches/**", ".github/workflows/**"]
   pull_request:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: build-${{ github.ref }}
@@ -33,28 +40,49 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       versions: ${{ steps.plan.outputs.versions }}
-      mode: ${{ steps.plan.outputs.mode }}
+      tests: ${{ steps.plan.outputs.tests }}
       ish: ${{ steps.plan.outputs.ish }}
+      channel: ${{ steps.plan.outputs.channel }}
+      tag: ${{ steps.plan.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          FORCE: ${{ inputs.force }}
         run: |
-          if [ "${{ github.event_name }}" = schedule ] && [ "${{ github.event.schedule }}" = "43 9 * * 0" ]; then
-            mode=retest; all=--all
-          elif [ "${{ github.event_name }}" = schedule ] || [ "${{ github.event_name }}" = workflow_dispatch ]; then
-            mode=release; all=; [ "${{ inputs.force }}" = true ] && all=--all
-          else
-            mode=check; all=--all
+          . scripts/lib.sh
+          all=--all tests=full ish='["release"]' channel= only_release=
+          case $EVENT/$GITHUB_REF in
+          pull_request/*) tests=smoke ;;
+          push/refs/heads/*) tests=smoke channel=dev ;;
+          push/refs/tags/*)
+            channel=stable
+            [ "$GITHUB_REF_NAME" = "v$COMPAT_VERSION" ] ||
+              die "tag $GITHUB_REF_NAME does not match COMPAT_VERSION $COMPAT_VERSION"
+            grep -E "^## $COMPAT_VERSION( |$)" CHANGELOG.md | grep -qv unreleased ||
+              die "CHANGELOG.md has no released section for $COMPAT_VERSION" ;;
+          schedule/*)
+            if [ "$SCHEDULE" = "43 9 * * 0" ]; then ish='["release","latest"]'
+            else channel=dev all= only_release=1; fi ;;
+          workflow_dispatch/*) channel=dev only_release=1; [ "$FORCE" = true ] || all= ;;
+          esac
+          tag=
+          if [ "$channel" = dev ] && gh release view "v$COMPAT_VERSION" >/dev/null 2>&1; then
+            echo "::warning::v$COMPAT_VERSION is released; bump COMPAT_VERSION for new dev releases"
+            channel=
+            # a scheduled or manual run exists only to release
+            [ -z "$only_release" ] || all=none
           fi
-          v=$(scripts/check-upstream.sh $all | jq -R . | jq -sc .)
-          echo "versions=$v" >> "$GITHUB_OUTPUT"
-          echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          # "release" is ISH_COMMIT (the App Store build), "latest" ISH_COMMIT_LATEST
-          if [ "$mode" = retest ]; then ish='["release","latest"]'; else ish='["release"]'; fi
-          echo "ish=$ish" >> "$GITHUB_OUTPUT"
-          echo "mode $mode, versions $v"
+          [ -z "$channel" ] || tag=$(release_tag "$channel")
+          if [ "$all" = none ]; then v='[]'
+          else v=$(scripts/check-upstream.sh $all | jq -R . | jq -sc .); fi
+          {
+            echo "versions=$v"; echo "tests=$tests"; echo "ish=$ish"
+            echo "channel=$channel"; echo "tag=$tag"
+          } | tee -a "$GITHUB_OUTPUT"
 
   build:
     needs: plan
@@ -87,13 +115,13 @@ jobs:
       - name: Build image
         run: scripts/build-image.sh ${{ matrix.version }}
       - name: Test (smoke)
-        if: needs.plan.outputs.mode == 'check'
+        if: needs.plan.outputs.tests == 'smoke'
         run: scripts/test.sh smoke ${{ matrix.version }} 2>&1 | tee -a out/ci.log
       - name: Test (full)
-        if: needs.plan.outputs.mode != 'check'
+        if: needs.plan.outputs.tests == 'full'
         run: scripts/test.sh full ${{ matrix.version }} 2>&1 | tee -a out/ci.log
       - name: Launch sweep
-        if: needs.plan.outputs.mode != 'check'
+        if: needs.plan.outputs.tests == 'full'
         run: scripts/sweep.sh ${{ matrix.version }} 2>&1 | tee -a out/ci.log
       - name: Show the end of the log as an annotation
         if: failure()
@@ -119,16 +147,28 @@ jobs:
             out/${{ matrix.version }}/report.tar.gz
             out/ci.log
           retention-days: 14
-      - name: Release
-        if: needs.plan.outputs.mode == 'release' && matrix.ish == 'release'
+
+  release:
+    needs: [plan, build]
+    if: needs.plan.outputs.channel != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # one release at a time, so two runs never race for a tag
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*-ish-release
+          path: out
+          merge-multiple: true
+      - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          . scripts/lib.sh
-          v=${{ matrix.version }}
-          d=out/$v
-          scripts/release-notes.sh "$v" > "$d/notes.md"
-          gh release create "$(release_tag "$v")" --title "Alpine $v for iSH (compat $COMPAT_VERSION)" \
-            --notes-file "$d/notes.md" --latest \
-            "$d/$IMAGE_NAME-$v-x86.tar.gz" "$d/$IMAGE_NAME-$v-x86.tar.gz.sha256" \
-            "$d"/ish-compat-*.apk "$d/manifest" "$d/report.tar.gz"
+          TAG: ${{ needs.plan.outputs.tag }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          VERSIONS: ${{ needs.plan.outputs.versions }}
+        run: scripts/publish-release.sh "$TAG" "$CHANNEL" $(jq -r '.[]' <<< "$VERSIONS")

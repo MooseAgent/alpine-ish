@@ -19,4 +19,4 @@ NOTES
 [ -f "$DEST/report/summary.md" ] && sed -n '/^| suite/,/^$/p' "$DEST/report/summary.md"
 [ -f "$DEST/report/sweep-summary.txt" ] && { echo; echo "Launch sweep: $(cat "$DEST/report/sweep-summary.txt")"; }
 echo
-echo "Full reports are attached as report.tar.gz."
+echo "Full reports are attached as \`$IMAGE_NAME-$version-report.tar.gz\`."
