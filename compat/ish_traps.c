@@ -616,11 +616,14 @@ static unsigned long hexval(const char **pp)
 }
 
 /* protection of the mapping holding addr, from /proc/self/maps; -1 if unknown */
-static int prot_of(unsigned long addr)
+/* the protection of the mapping holding addr, and the file and offset
+ * behind it if path is given ("" when anonymous) */
+static int map_of(unsigned long addr, char *path, unsigned long *foff)
 {
 	char buf[2048];
 	long keep = 0, got;
 	int fd = R(NR_open, "/proc/self/maps", 02000000, 0, 0, 0, 0), prot = -1;
+	if (path) path[0] = 0;
 	if (fd < 0) return -1;
 	while (prot < 0 && (got = R(NR_read, fd, buf + keep, sizeof buf - keep, 0, 0, 0)) > 0) {
 		char *q = buf, *end = buf + keep + got, *nl;
@@ -632,8 +635,19 @@ static int prot_of(unsigned long addr)
 			if (*t == '-') {
 				t++;
 				e = hexval(&t);
-				if (*t == ' ' && addr >= s && addr < e && nl - t > 4)
+				if (*t == ' ' && addr >= s && addr < e && nl - t > 4) {
 					prot = (t[1] == 'r') | (t[2] == 'w') << 1 | (t[3] == 'x') << 2;
+					/* " rwxp offset dev inode path" */
+					const char *u = t + 6;
+					unsigned long off = hexval(&u);
+					while (u < nl && *u != '/') u++;
+					long n = nl - u;
+					if (path && n > 0 && n < 256) {
+						for (long i = 0; i < n; i++) path[i] = u[i];
+						path[n] = 0;
+						*foff = off + (addr - s);
+					}
+				}
 			}
 			q = nl + 1;
 		}
@@ -643,6 +657,29 @@ static int prot_of(unsigned long addr)
 	}
 	R(NR_close, fd, 0, 0, 0, 0, 0);
 	return prot;
+}
+
+/* Write a fix of the same length into the file the code came from, so
+ * later processes never trap on it. Only for rewrites a real CPU runs
+ * the same way (a prefix it ignores, prefixes reordered), and only if
+ * the file still holds the old bytes there. The code ran, so these are
+ * instructions, never data. Errors (no write access) are ignored. */
+#define NR_pread64 180
+#define NR_pwrite64 181
+static void persist(const char *path, unsigned long foff, const unsigned char *old, const unsigned char *new, int n)
+{
+	if (path[0] != '/') return;
+	for (const char *q = path; *q; q++)
+		if (*q == '(') return;   /* " (deleted)": a temporary copy of ours */
+	long fd = R(NR_open, path, 02 | 02000000 /* O_RDWR|O_CLOEXEC */, 0, 0, 0, 0);
+	if (fd < 0) return;
+	unsigned char cur[16];
+	if (R(NR_pread64, fd, cur, n, foff, 0, 0) == n) {
+		int same = 1;
+		for (int i = 0; i < n; i++) same &= cur[i] == old[i];
+		if (same) R(NR_pwrite64, fd, new, n, foff, 0, 0);
+	}
+	R(NR_close, fd, 0, 0, 0, 0, 0);
 }
 
 /* Replace code pages with patched copies. iSH keeps running code it has
@@ -659,8 +696,44 @@ static volatile int code_lock;
 static unsigned char code_buf[8192];
 static unsigned code_seq;
 
+/* Pages replaced by replace_code map a temporary file from then on;
+ * remember which file each came from, for persist. */
+static struct { unsigned long page, foff; char path[120]; } origin[32];
+static int n_origin;
+
+static void note_origin(unsigned long page, unsigned long len)
+{
+	for (unsigned long p = page; p < page + len; p += 4096) {
+		int i;
+		for (i = 0; i < n_origin && origin[i].page != p; i++) ;
+		if (i < n_origin || n_origin == 32) continue;
+		char path[256];
+		unsigned long foff = 0;
+		map_of(p, path, &foff);
+		int l = 0;
+		while (path[l] && l < 119) l++;
+		if (!path[0] || path[l]) continue;   /* anonymous, or too long */
+		for (int k = 0; k <= l; k++) origin[n_origin].path[k] = path[k];
+		origin[n_origin].page = p, origin[n_origin].foff = foff;
+		n_origin++;
+	}
+}
+
+/* the file and offset behind addr, as the program mapped it */
+static void file_of(unsigned long addr, char *path, unsigned long *foff)
+{
+	for (int i = 0; i < n_origin; i++)
+		if (addr - origin[i].page < 4096) {
+			for (int k = 0; (path[k] = origin[i].path[k]); k++) ;
+			*foff = origin[i].foff + (addr - origin[i].page);
+			return;
+		}
+	map_of(addr, path, foff);
+}
+
 static int replace_code(unsigned long page, unsigned long len, int prot)
 {
+	note_origin(page, len);
 	/* no pointer tables: the blob must stay free of relocations */
 	static const char dirs[] = "/dev/shm/\0/tmp/\0/var/tmp/\0";
 	char path[64];
@@ -730,7 +803,7 @@ static void translate_site(unsigned char *ip, unsigned n)
 
 	unsigned long page = (unsigned long)ip & -4096UL;
 	unsigned long len = ((unsigned long)ip + n - page + 4095) & -4096UL;
-	int prot = prot_of((unsigned long)ip);
+	int prot = map_of((unsigned long)ip, 0, 0);
 	if (prot < 0) prot = PROT_READ | PROT_EXEC;
 	for (unsigned long i = 0; i < len; i++) code_buf[i] = ((unsigned char *)page)[i];
 	unsigned char *at = code_buf + ((unsigned long)ip - page);
@@ -769,13 +842,17 @@ static int fix_rep_prefix(unsigned long *g)
 
 	unsigned long page = (unsigned long)ip & -4096UL;
 	unsigned long len = ((unsigned long)ip + rep + 1 - page + 4095) & -4096UL;
-	int prot = prot_of((unsigned long)ip);
+	char path[256];
+	unsigned long foff = 0;
+	int prot = map_of((unsigned long)ip, 0, 0);
 	if (prot < 0) prot = PROT_READ | PROT_EXEC;
 	while (__sync_lock_test_and_set(&code_lock, 1)) R(NR_sched_yield, 0, 0, 0, 0, 0, 0);
+	file_of((unsigned long)ip + rep, path, &foff);
 	int ok = 1;
 	if (ip[rep] == 0xf2 || ip[rep] == 0xf3) {
 		for (unsigned long i = 0; i < len; i++) code_buf[i] = ((unsigned char *)page)[i];
 		code_buf[(unsigned long)ip - page + rep] = 0x3e;
+		persist(path, foff, ip + rep, (const unsigned char *)"\x3e", 1);
 		ok = replace_code(page, len, prot) == 0;
 	}
 	__sync_lock_release(&code_lock);
@@ -808,9 +885,12 @@ static void ish_sigsegv(int sig, siginfo_t *si, void *ctx)
 
 	unsigned long page = (unsigned long)ip & -4096UL;
 	unsigned long len = ((unsigned long)ip + n - page + 4095) & -4096UL;
-	int prot = prot_of((unsigned long)ip);
+	char path[256];
+	unsigned long foff = 0;
+	int prot = map_of((unsigned long)ip, 0, 0);
 	if (prot < 0) prot = PROT_READ | PROT_EXEC;
 	while (__sync_lock_test_and_set(&code_lock, 1)) R(NR_sched_yield, 0, 0, 0, 0, 0, 0);
+	file_of((unsigned long)ip, path, &foff);
 	if (ip[gs] != 0x65 || ip[os] != 0x66) {
 		/* another thread fixed it meanwhile */
 		__sync_lock_release(&code_lock);
@@ -818,6 +898,7 @@ static void ish_sigsegv(int sig, siginfo_t *si, void *ctx)
 	}
 	for (unsigned long i = 0; i < len; i++) code_buf[i] = ((unsigned char *)page)[i];
 	for (int i = 0; i < n; i++) code_buf[(unsigned long)ip - page + i] = fixed[i];
+	persist(path, foff, ip, fixed, n);
 	int ok = replace_code(page, len, prot) == 0;
 	__sync_lock_release(&code_lock);
 	if (!ok) forward(SIGSEGV, si, ctx);
