@@ -37,6 +37,9 @@ ROOT="$WORK/rootfs"
 mkdir -p "$WORK"
 mkdir -p "$ROOT"
 tar -xzf /src/minirootfs.tar.gz -C "$ROOT"
+# package scripts run chrooted and write to /dev/null; without the node
+# they leave a regular file there, which would shadow iSH's own /dev
+for d in "null 1 3" "zero 1 5" "random 1 8" "urandom 1 9"; do set -- $d; mknod -m 666 "$ROOT/dev/$1" c "$2" "$3"; done
 {
 	echo "https://dl-cdn.alpinelinux.org/alpine/$ALPINE_BRANCH/main"
 	echo "https://dl-cdn.alpinelinux.org/alpine/$ALPINE_BRANCH/community"
@@ -51,7 +54,8 @@ if [ -z "$STOCK" ]; then
 	cp "$PKG" "$ROOT/usr/share/ish-compat/"   # for: apk add --allow-untrusted <it>
 fi
 
-# iSH specifics
+# iSH specifics: iSH makes its own device nodes at boot
+find "$ROOT/dev" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
 mkdir -p "$ROOT/dev/shm" && chmod 1777 "$ROOT/dev/shm"   # POSIX semaphores
 rm -rf "$ROOT/ish"   # a /ish dir makes iSH overwrite /etc/apk/repositories on boot
 cat > "$ROOT/etc/motd" <<'MOTD'
