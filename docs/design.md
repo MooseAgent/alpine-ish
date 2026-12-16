@@ -36,22 +36,43 @@ exactly.
    PT_GNU_STACK program header, which musl only reads for a stack size
    hint.
 2. The ELF entry point moves to the blob's entry shim (`entry.s`). Before
-   musl runs, the shim installs the SIGILL/SIGSEGV handlers with raw
-   syscalls and edits the auxiliary vector. AT_SYSINFO becomes the
-   layer's syscall trampoline, which musl then installs as `%gs:16` in
-   every thread; every non-cancellable syscall goes through it.
-   AT_SYSINFO_EHDR becomes 0, so musl skips iSH's vDSO and its
-   clock_gettime, which rejects clocks the fixup can map.
-3. Cancellable syscalls use `int $0x80` inside `__syscall_cp_asm`. The 5
-   bytes after that instruction become a jump to `__ish_cp_ret`, which
-   sends failed calls to the same fixup. The `int $0x80` stays inside
-   musl's `__cp_begin..__cp_end` range, so thread cancellation works.
-4. The exported `recvmsg` symbol points at a wrapper. iSH consumes the
-   data before failing, so this one needs fixing before the call.
+   musl runs, the shim installs the SIGILL, SIGSEGV and SIGSYS handlers
+   with raw syscalls and sets AT_SYSINFO in the auxiliary vector to the
+   layer's syscall trampoline. musl installs that as `%gs:16` in every
+   thread, so every non-cancellable syscall goes through it.
+3. Cancellable syscalls use `int $0x80` inside `__syscall_cp_asm`. The 8
+   bytes before it become a call to `__ish_cp_pre`, which skips numbers
+   known to be missing, and the 5 bytes after it a jump to
+   `__ish_cp_ret`, which sends failed calls to the same fixup. The
+   `int $0x80` stays inside musl's `__cp_begin..__cp_end` range, so
+   thread cancellation works.
+4. Two exported symbols point at wrappers. `recvmsg`: iSH consumes the
+   data before failing, so it needs fixing before the call.
+   `__clock_gettime64`: musl answers through iSH's vDSO, which rejects
+   some clocks; the wrapper retries those through the emulation.
 
 The fixup (`ish_compat.c`) only sees calls that failed. A call that
 succeeds is never touched, so when an iSH version gains a feature the
-emulation simply stops running.
+emulation simply stops running. A number that failed once is recorded
+in `__ish_skip`, and later calls go straight to the emulation.
+
+## iSH versions
+
+Users run the App Store iSH (1.3.2, build 494, May 2023), so the tests
+pin that build. It differs from current upstream master in ways the
+layer has to handle:
+
+- A missing syscall raises SIGSYS (master returns ENOSYS). The layer's
+  SIGSYS handler emulates the call or returns ENOSYS, as Linux would.
+  Each number traps at most once per process; after that `__ish_skip`
+  routes it to the emulation without a syscall.
+- The layer must keep its signal handlers even when a program sets its
+  own: procps and vim install handlers for SIGSYS, and Python's
+  faulthandler for SIGILL and SIGSEGV. rt_sigaction is in `__ish_skip`
+  from the start, so it always reaches `__ish_sigaction`, which records
+  the program's handler for these three signals and leaves the layer's
+  in place. A fault the layer cannot handle is passed to the program's
+  handler, or to the default action. SIGSYS is never passed on.
 
 Steps 3 and 4 depend on musl's code. They need an exact byte pattern
 and an exact symbol name. If a musl release changes them, `patch-libc`
@@ -83,27 +104,43 @@ is compiled without vectorization, so it cannot use the instructions it
 emulates. For x87, iSH does not track empty registers, so the handler pops
 all eight, computes, and pushes them back in the right order.
 
-Two iSH limits show through:
+A signal costs 20 to 40 us in iSH, and emulated instructions usually sit
+in loops. So after the first trap, an instruction of 5 bytes or more is
+replaced by a jump to a small per-site stub, which calls
+`__ish_xlat_thunk`: it saves the registers and flags into the same array
+a signal context has, runs the same C emulation on a copy of the original
+instruction, and restores everything, flags included. That costs about
+2 us. Shorter instructions (most x87 ones, divps, cvtdq2pd with register
+operands) cannot hold the 5-byte jump without overwriting the next
+instruction, which may be a branch target, so they stay on the signal
+path. `tests/bench/bench.c` measures these paths.
+
+Two iSH limits show through on the signal path:
 
 - `sigreturn` keeps the old CF and OF, so `ptest` and `popcnt` return
-  with the right ZF but stale CF/OF.
+  with the right ZF but stale CF/OF the first time. The thunk sets all
+  flags with `popf`, so later executions are right.
 - iSH computes `fsin`/`fcos` in double precision, which the fptan and
   fsincos emulation uses.
 
 ## Code patching at run time
 
-The SIGSEGV handler fixes the gs-prefix bug by reordering prefixes in the
-faulting code. iSH keeps running code it has already translated when that
-code is overwritten in place, but drops translations of pages that are
-unmapped. So the handler writes the patched pages to a temporary file
-and maps it over the old pages with MAP_FIXED. That replaces them in one
-step, and other threads never see a gap.
+iSH keeps running code it has already translated when that code is
+overwritten in place, but drops translations of pages that are
+unmapped. So all run-time patches (the gs-prefix repair, rep-prefix
+repair, instruction translation) write the patched pages to a temporary
+file and map it over the old pages with MAP_FIXED. That replaces them in
+one step, and other threads never see a gap. The stubs live in fresh
+pages that iSH has never translated.
 
 ## Testing
 
 `scripts/test.sh` runs everything in the iSH Linux command-line build,
-pinned to one iSH commit (`ISH_COMMIT`), with two harness patches for
-host-only bugs (`ish-patches/harness/`).
+pinned to the App Store build (`ISH_COMMIT`), with two harness patches
+for host-only bugs (`ish-patches/harness/`). The test rootfs gets the
+device nodes the app creates at boot, and the test packages are
+installed natively; the cli suite checks `apk add` and the trigger inside
+iSH separately.
 
 - Unit tests (`tests/unit/`) compare output in iSH with the same binary on
   real hardware. `tests/unit/allowed-diffs.txt` lists the accepted

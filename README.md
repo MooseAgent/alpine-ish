@@ -41,15 +41,14 @@ in place. `apk del ish-compat` restores Alpine's libc byte for byte.
 
 ## Known limits
 
-Some failures come from iSH itself and need a fixed iSH build, not a
-different image. The main ones are: `cmpps`, `movlhps`/`movhlps` and
-some `shufps` masks compute wrong results without any error. numpy's
-FFT is wrong, and the GCC 15 in this image can miscompile code when
-it runs inside iSH (GCC 10 on the old Alpine 3.14 image does not). Node.js
-crashes, OpenSSH 10's `sshd` needs seccomp
-(use `dropbear` instead), and `/proc/loadavg` is missing. See
-[docs/ish-bugs.md](docs/ish-bugs.md). Patches for some of these are in
-`ish-patches/upstream/` for anyone who builds iSH themselves.
+The image is tested on the App Store iSH (1.3.2, build 494). Some
+failures come from iSH itself and only a new iSH release can fix them.
+The main ones: `cmpps`, `movlhps`/`movhlps` and some `shufps` masks
+compute wrong results without any error, so numpy's FFT is wrong and the
+GCC 15 in this image can miscompile code when it runs inside iSH (GCC 10
+on the old Alpine 3.14 image does not). Node.js crashes, OpenSSH 10's
+`sshd` needs seccomp (use `dropbear` instead), and `/proc/loadavg` is
+missing. See [docs/ish-bugs.md](docs/ish-bugs.md).
 
 Each release lists its test results: unit tests of the layer, about
 75 command-line checks, 40 Python checks, and a launch sweep that starts
@@ -63,7 +62,7 @@ and reports differences.
 | `compat/` | the compatibility layer, `patch-libc`, and the apk package |
 | `scripts/` | build, test and release scripts |
 | `tests/` | unit tests, test suites, baselines, package lists |
-| `ish-patches/` | patches to iSH: test harness fixes and fixes for iSH itself |
+| `ish-patches/` | fixes to iSH's Linux build, for the tests only |
 | `docs/` | design notes and the list of known iSH bugs |
 
 Maintainers: see [MAINTAINING.md](MAINTAINING.md). A test-by-test

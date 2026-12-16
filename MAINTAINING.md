@@ -94,6 +94,20 @@ To try a change to the layer on an existing image without a full build,
 `make compat` builds `compat/patch-libc`. Copy it into the image and run
 it: it replaces an older layer in place.
 
+## Performance
+
+The layer runs in every process, so its costs multiply. Measure before
+and after a change with `tests/bench/bench.c` (build it in the i386
+builder container, run it in iSH on a patched rootfs). On the App Store
+iSH under the Linux build, December 2026: getppid 0.5 us, clock_gettime
+1.1 us, an emulated 5+ byte instruction 2 to 3 us after its first
+execution, an emulated short instruction (signal path) 20 to 35 us.
+
+The rules the code follows: nothing on the path of a successful syscall
+except one table lookup; anything that would trap repeatedly is patched
+once (skip table, translated instructions, prefix repairs); patched code
+goes in through a page remap, never an in-place write.
+
 ## Changing the layer
 
 - Bump `COMPAT_VERSION` in `config.env` for every change under `compat/`,

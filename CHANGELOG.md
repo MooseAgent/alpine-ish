@@ -3,7 +3,7 @@
 Versions of the ish-compat layer (`COMPAT_VERSION`). Image releases are
 tagged `v<alpine version>-compat<compat version>`.
 
-## 1.0.0 (2026-12-14)
+## 1.0.0 (unreleased)
 
 First release of the on-device design: Alpine's own packages, with
 musl's libc patched by the ish-compat apk trigger.
@@ -20,5 +20,11 @@ musl's libc patched by the ish-compat apk trigger.
   are replaced by a no-op prefix in the code.
 - gs-prefix repair, applied by mapping patched pages so iSH retranslates
   them.
+- Works on the App Store iSH (1.3.2), which raises SIGSYS for missing
+  syscalls, and keeps its signal handlers when programs set their own.
+- Emulated instructions of 5 bytes or more are translated to a thunk
+  call after the first trap (about 10x faster than a signal).
+- Cancellable syscalls skip numbers known to be missing; clock_gettime
+  goes through the vDSO with a fallback for clocks iSH rejects.
 - `patch-libc --undo` restores Alpine's libc exactly; `--check` reports
-  the state.
+  the state and reads only the ELF headers.
