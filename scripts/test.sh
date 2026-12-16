@@ -16,21 +16,17 @@ find "$REP" -mindepth 1 -maxdepth 1 ! -name 'sweep*' ! -name klog-sweep -exec rm
 export ISH
 ISH=$(SCRIPT_QUIET=1 "$ROOT/scripts/build-ish.sh")
 
-RFS="$CACHE/rootfs-$label-$tier"
-rm -rf "$RFS"
-"$ISH/tools/fakefsify" "$IMG" "$RFS"
-run() { "$ROOT/scripts/ish-run.sh" "$RFS" /dev/null "$@"; }
-if [ -n "${EXTRA_CA_CERT:-}" ]; then
-	run /bin/sh -c 'cat >> /etc/ssl/certs/ca-certificates.crt' < "$EXTRA_CA_CERT"
-fi
 log "installing test packages ($tier)"
 "$ROOT/scripts/resolve-packages.sh" "$version" "$ROOT/tests/packages-$tier.txt" \
 	> "$REP/packages-wanted.txt" 2> "$REP/packages-unavailable.txt"
-# shellcheck disable=SC2046
-timeout 3600 "$ROOT/scripts/ish-run.sh" "$RFS" "$REP/apk.klog" /sbin/apk add -q \
-	$(cat "$REP/packages-wanted.txt") > "$REP/apk.log" 2>&1 ||
-	log "apk add reported errors (often a package script that crashed in iSH), see $REP/apk.log"
-# ca-certificates triggers rewrite the bundle
+TIMG="$CACHE/testimg-$label-$tier.tar.gz"
+"$ROOT/scripts/install-packages.sh" "$IMG" "$REP/packages-wanted.txt" "$TIMG" 2> "$REP/apk.log"
+
+RFS="$CACHE/rootfs-$label-$tier"
+rm -rf "$RFS"
+"$ISH/tools/fakefsify" "$TIMG" "$RFS"
+ish_prepare_rootfs "$RFS"
+run() { "$ROOT/scripts/ish-run.sh" "$RFS" /dev/null "$@"; }
 if [ -n "${EXTRA_CA_CERT:-}" ]; then
 	run /bin/sh -c 'cat >> /etc/ssl/certs/ca-certificates.crt' < "$EXTRA_CA_CERT"
 fi
@@ -40,10 +36,20 @@ run /sbin/apk info -v 2>/dev/null | sort > "$REP/packages.txt"
 status=0
 log "unit tests"
 "$ROOT/scripts/test-unit.sh" "$version" "$RFS" "$REP" || status=1
+# The suites run in parallel (TEST_JOBS, default: number of CPUs), each on
+# its own copy of the rootfs so they cannot see each other's files.
+jobs=${TEST_JOBS:-$(nproc)}
+pids=()
 for s in cli py node; do
+	if [ "${#pids[@]}" -ge "$jobs" ]; then wait "${pids[0]}"; pids=("${pids[@]:1}"); fi
 	log "suite $s ($tier)"
-	"$ROOT/scripts/run-suite.sh" "$RFS" "$ROOT/tests/suites/$s.tsv" "$tier" "$REP/$s.tsv" "$REP/klog-$s"
+	rm -rf "$RFS-$s"
+	cp -a "$RFS" "$RFS-$s"
+	"$ROOT/scripts/run-suite.sh" "$RFS-$s" "$ROOT/tests/suites/$s.tsv" "$tier" "$REP/$s.tsv" "$REP/klog-$s" 2>/dev/null &
+	pids+=($!)
 done
+wait
+rm -rf "$RFS"-cli "$RFS"-py "$RFS"-node
 "$ROOT/scripts/report.sh" "$label" "$tier" || status=1
 log "report: $REP/summary.md"
 exit $status

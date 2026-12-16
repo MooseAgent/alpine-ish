@@ -11,7 +11,8 @@ for bin in "$nat"/*.bin; do
 	t=$(basename "$bin" .bin)
 	[ -n "${UNIT_RECHECK:-}" ] || {
 	"$ROOT/scripts/ish-run.sh" "$r" /dev/null /bin/sh -c "cat > /root/$t; chmod +x /root/$t" < "$bin"
-	timeout 300 "$ROOT/scripts/ish-run.sh" "$r" "$nat/$t.klog" "/root/$t" > "$nat/$t.ish" 2>&1 || true
+	# not as pid 1: when pid 1 exits, iSH kills the remaining threads
+	timeout 300 "$ROOT/scripts/ish-run.sh" "$r" "$nat/$t.klog" /bin/sh -c "/root/$t" > "$nat/$t.ish" 2>&1 || true
 	}
 	case $t in
 	ishtest)

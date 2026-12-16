@@ -12,14 +12,18 @@ IMG=$(label_image "$label")
 REP="$DEST/report"
 mkdir -p "$REP"
 pkgs=$("$ROOT/scripts/resolve-packages.sh" "$version" "$ROOT/tests/packages-sweep.txt" 2> "$REP/sweep-unavailable.txt" | tr '\n' ' ')
+# one installed rootfs for both runs, so they start the same files
+printf '%s\n' $pkgs > "$REP/sweep-packages.txt"
+TIMG="$CACHE/testimg-$label-sweep.tar.gz"
+log "installing packages"
+"$ROOT/scripts/install-packages.sh" "$IMG" "$REP/sweep-packages.txt" "$TIMG" 2> "$REP/sweep-apk.log"
 
 log "native run"
 mapfile -t args < <(docker_args)
-docker import --platform linux/386 "$IMG" "local/$IMAGE_NAME-sweep:$label" >/dev/null
-docker run "${args[@]}" -v "$ROOT/tests:/tests:ro" "local/$IMAGE_NAME-sweep:$label" sh -c '
-	[ -n "${EXTRA_CA_CERT:-}" ] && cat "$EXTRA_CA_CERT" >> /etc/ssl/certs/ca-certificates.crt
-	apk add -q '"$pkgs"' >/dev/null 2>&1 || { apk add '"$pkgs"' >&2; exit 1; }
-	sh /tests/sweep-inner.sh '"$pkgs" > "$REP/sweep-native.tsv" || die "native run failed"
+docker import --platform linux/386 "$TIMG" "local/$IMAGE_NAME-sweep:$label" >/dev/null
+# shellcheck disable=SC2086
+docker run "${args[@]}" -v "$ROOT/tests:/tests:ro" "local/$IMAGE_NAME-sweep:$label" \
+	sh /tests/sweep-inner.sh $pkgs > "$REP/sweep-native.tsv" || die "native run failed"
 docker image rm "local/$IMAGE_NAME-sweep:$label" >/dev/null
 
 log "iSH run"
@@ -27,14 +31,9 @@ export ISH
 ISH=$("$ROOT/scripts/build-ish.sh")
 RFS="$CACHE/rootfs-$label-sweep"
 rm -rf "$RFS"
-"$ISH/tools/fakefsify" "$IMG" "$RFS"
+"$ISH/tools/fakefsify" "$TIMG" "$RFS"
+ish_prepare_rootfs "$RFS"
 run() { "$ROOT/scripts/ish-run.sh" "$RFS" "$@"; }
-if [ -n "${EXTRA_CA_CERT:-}" ]; then
-	run /dev/null /bin/sh -c 'cat >> /etc/ssl/certs/ca-certificates.crt' < "$EXTRA_CA_CERT"
-fi
-# shellcheck disable=SC2086
-timeout 7200 "$ROOT/scripts/ish-run.sh" "$RFS" "$REP/sweep-apk.klog" /sbin/apk add -q $pkgs > "$REP/sweep-apk.log" 2>&1 ||
-	log "apk add reported errors in iSH (often a package script that crashed), see $REP/sweep-apk.log"
 run /dev/null /bin/sh -c 'cat > /root/sweep-inner.sh' < "$ROOT/tests/sweep-inner.sh"
 # shellcheck disable=SC2086
 timeout 14400 "$ROOT/scripts/ish-run.sh" "$RFS" "$REP/sweep.klog" /bin/sh /root/sweep-inner.sh $pkgs > "$REP/sweep-ish.tsv" 2>/dev/null || true

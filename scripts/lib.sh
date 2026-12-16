@@ -80,3 +80,19 @@ label_image() {
 	[ -n "$f" ] || die "no image in $OUT/$1; run scripts/build-image.sh"
 	echo "$f"
 }
+
+# Create the device nodes the iSH app creates at boot (app/AppDelegate.m).
+# The Linux command-line build of the App Store iSH (build 494) does not,
+# and without them /dev/null becomes a regular file and ptys are missing.
+#   ish_prepare_rootfs ROOTFS
+ish_prepare_rootfs() {
+	"$ROOT/scripts/ish-run.sh" "$1" /dev/null /bin/sh -c '
+		set -e
+		umask 000
+		mkdev() { rm -f "$1"; mknod "$1" c "$2" "$3"; }
+		for i in 1 2 3 4 5 6 7; do mkdev /dev/tty$i 4 $i; done
+		mkdev /dev/tty 5 0; mkdev /dev/console 5 1; mkdev /dev/ptmx 5 2
+		mkdev /dev/null 1 3; mkdev /dev/zero 1 5; mkdev /dev/full 1 7
+		mkdev /dev/random 1 8; mkdev /dev/urandom 1 9
+		mkdir -p /dev/pts /dev/shm; chmod 1777 /dev/shm' </dev/null
+}

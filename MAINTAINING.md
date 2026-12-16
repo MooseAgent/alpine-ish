@@ -88,7 +88,7 @@ Most breakage after an Alpine update falls into one of these cases.
    (`compat/ish_compat.c`) and a check in `tests/unit/ishtest.c`.
 4. A failure that the layer cannot fix (wrong results with no fault, a
    crash inside iSH): note it in `docs/ish-bugs.md` and, if possible, add
-   a fix to `ish-patches/upstream/`.
+   describe how to reproduce it so it can be reported upstream.
 
 To try a change to the layer on an existing image without a full build,
 `make compat` builds `compat/patch-libc`. Copy it into the image and run
@@ -119,14 +119,19 @@ To keep building the previous branch for a while, list it too
 - `tests/packages-*.txt` for packages that were renamed or removed
   (`apk add` fails on unknown names)
 
-## Moving to a newer iSH
+## Which iSH the tests use
 
-`ISH_COMMIT` in `config.env` pins the iSH used for tests. To move it,
-change the commit, run `scripts/build-ish.sh` (it fails if a harness patch
-no longer applies), run the full tests, and update the baselines and
-`docs/ish-bugs.md` for whatever iSH fixed. `scripts/build-ish.sh
---upstream-fixes` builds iSH with `ish-patches/upstream/` applied, to check
-those patches.
+`ISH_COMMIT` in `config.env` is the source of the App Store release
+(iSH 1.3.2, build 494, tag `builds/494`), because that is what users run.
+When a new App Store version comes out, find its `builds/N` tag (the
+build number is in the app's About screen and in the release notes on
+ish.app), set `ISH_COMMIT` to it, run `scripts/build-ish.sh` (it fails if
+a harness patch no longer applies), run the full tests, and update the
+baselines and `docs/ish-bugs.md`.
+
+The weekly CI run also tests `ISH_COMMIT_LATEST` (upstream master) as an
+early warning; its failures are reported but do not fail the run. To try
+it locally: `ISH_COMMIT=master scripts/test.sh smoke <version>`.
 
 ## Risks to watch
 

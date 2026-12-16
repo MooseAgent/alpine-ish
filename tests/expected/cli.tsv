@@ -73,3 +73,5 @@ gh (Go)	FLAKY	network timing
 rclone (Go)	FLAKY	network timing
 git-lfs (Go)	PASS	
 dropbear + ssh localhost	PASS	
+apk add in iSH	PASS	
+apk fix musl keeps the layer	PASS	

@@ -79,3 +79,5 @@ gh (Go)	full	gh version	gh --version
 rclone (Go)	full	rclone	rclone version | head -1
 git-lfs (Go)	full	git-lfs	git lfs version
 dropbear + ssh localhost	full	ssh-ok	mkdir -p /etc/dropbear ~/.ssh; [ -f ~/.ssh/id_ed25519 ] || ssh-keygen -q -t ed25519 -N "" -f ~/.ssh/id_ed25519; cp ~/.ssh/id_ed25519.pub ~/.ssh/authorized_keys; chmod 600 ~/.ssh/authorized_keys; dropbear -R -p 2226 -P /root/t/db.pid; sleep 3; ssh -p 2226 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes root@127.0.0.1 "echo ssh-ok"; kill $(cat /root/t/db.pid)
+apk add in iSH	smoke	lua-ok	apk add -q lua5.4 && lua5.4 -e "print(\"lua-ok\")"
+apk fix musl keeps the layer	smoke	patched	apk fix -q musl && /usr/libexec/ish-compat/patch-libc --check
