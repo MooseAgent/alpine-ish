@@ -10,4 +10,4 @@ node https fetch	FLAKY	slow TLS in iSH; a proxy may drop the tunnel first
 node worker_threads	PASS	Node.js crashes in iSH
 npm version	PASS	Node.js crashes in iSH
 npm install pure-JS libs	FAIL	V8 aborts (Check failed) in iSH
-express app	PASS
+express app	FAIL	npm install fails in iSH (V8 aborts or segfaults), with or without fix-code
