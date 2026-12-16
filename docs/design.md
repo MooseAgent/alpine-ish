@@ -22,7 +22,7 @@ Options that were tried or considered:
 |---|---|
 | rebuilt musl in our own apk repository | works, but needs a hosted repository, a signing key, and a rebuild for every musl release; `apk add build-base` silently replaced a tag-pinned musl with Alpine's |
 | `LD_PRELOAD` library | works with stock musl, but processes started with a clean environment (OpenRC services, `env -i`, sudo) miss it |
-| rewriting instructions in installed binaries | unsafe: linear disassembly of x86 cannot reliably tell code from data |
+| rewriting instructions in installed binaries | unsafe as a general method (linear disassembly of x86 cannot always tell code from data); used narrowly for instructions iSH executes wrongly without trapping, which nothing at run time can catch (see below) |
 | patch Alpine's libc on the device from an apk trigger | chosen |
 
 ## How the patch works
@@ -132,6 +132,33 @@ repair, instruction translation) write the patched pages to a temporary
 file and map it over the old pages with MAP_FIXED. That replaces them in
 one step, and other threads never see a gap. The stubs live in fresh
 pages that iSH has never translated.
+
+## Instructions iSH executes wrongly
+
+Some SSE instructions run without any error but give wrong results in
+iSH (docs/ish-bugs.md). Nothing traps, so the layer never sees them. The
+only place to fix them is the code itself, before it runs.
+
+`fix-code` (from the same package) rewrites them in installed files. The
+apk trigger runs it on every directory a package changed, on the files
+whose status changed since its last run; installing or upgrading
+ish-compat checks every binary. It decodes each executable section
+linearly, as objdump does (`x86len.h`; its instruction boundaries match
+objdump's on the 1,264 ELF files of the full test image, except inside
+data embedded in hand-written assembly). A site is rewritten only after
+a run of valid instructions and only into an instruction of the same
+length that gives the result the original gives on a real CPU, so the
+file stays correct on any x86 CPU. The new file replaces the old one by
+rename, keeping mode, owner and times.
+
+Rewritten now: `shufpd $1,%xmmN,%xmmN` to `pshufd $0x4e,%xmmN,%xmmN`.
+The other wrong forms (register movlhps/movhlps, some shufps masks,
+cmpps, cmppd) are 3 to 5 bytes with no same-length equivalent; they
+would need a jump to a stub in a new segment. `fix-code -n -v PATH`
+counts them.
+
+`apk audit` lists rewritten files as changed; `apk fix PKG` restores
+Alpine's file, and the trigger then fixes it again.
 
 ## Testing
 

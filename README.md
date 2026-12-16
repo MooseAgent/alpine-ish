@@ -39,18 +39,21 @@ Programs that do not use musl's shared libc (static binaries, Go
 programs) run without the layer. They behave as on stock Alpine in iSH.
 
 `/usr/libexec/ish-compat/patch-libc --check` shows whether the layer is
-in place. `apk del ish-compat` restores Alpine's libc byte for byte.
+in place. `apk del ish-compat` restores Alpine's libc byte for byte;
+binaries `fix-code` rewrote stay rewritten (they run the same on any x86
+CPU) until `apk fix` reinstalls them.
 
 ## Known limits
 
 The image is tested on the App Store iSH (1.3.2, build 494). Some
 failures come from iSH itself and only a new iSH release can fix them.
-The main ones: `cmpps`, `movlhps`/`movhlps` and some `shufps` masks
-compute wrong results without any error, so numpy's FFT is wrong and the
-GCC 15 in this image can miscompile code when it runs inside iSH (GCC 10
-on the old Alpine 3.14 image does not). Node.js runs, but `npm install`
-fails, and Node crashes outright on upstream iSH master. OpenSSH 10's
-`sshd` needs seccomp (use `dropbear` instead), and `/proc/loadavg` is
+The main ones: `cmpps`, `cmppd`, `movlhps`/`movhlps` and some `shufps`
+masks compute wrong results without any error, so numpy's FFT and some
+OpenBLAS kernels are wrong. (The one such form GCC 15 relies on is
+rewritten in installed binaries by `fix-code`, so GCC works.) Go
+programs need `GODEBUG=asyncpreemptoff=1`, which login shells set; the
+static `go` tool can still crash. Node.js runs, but `npm install` fails,
+and Node crashes outright on upstream iSH master. `/proc/loadavg` is
 missing. See [docs/ish-bugs.md](docs/ish-bugs.md).
 
 Each release lists its test results: unit tests of the layer, about

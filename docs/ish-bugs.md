@@ -28,19 +28,20 @@ this project.
 | rep/repne prefix in front of a non-string instruction | SIGILL (OpenBLAS's KATMAI kernels) | prefix replaced by a ds prefix in the code |
 | x87 fyl2xp1, fprem1, fptan, fsincos missing | SIGILL in libm (log1p, remainder) | emulated |
 | a gs prefix before an operand-size prefix (65 66) is dropped | TLS accesses fault near 4 GiB (Rust, Node, LLVM) | prefixes reordered in the code |
+| shufpd with the same register for both operands and imm&3 = 1 (swap the halves) writes the low half before reading it | wrong results, no crash: GCC 15's own code (varargs calls compiled wrongly), cc1plus, lto1, cmake, numpy, scipy, LLVM; 2,024 sites in 98 files of the test image | `fix-code` rewrites it as `pshufd $0x4e` (same length, same result) in installed binaries, from the apk trigger |
+| no seccomp; prctl PR_SET_NO_NEW_PRIVS gives EINVAL | OpenSSH 10's sshd-auth exits, so `ssh` to the device fails | no_new_privs is reported as set (iSH cannot enforce it); seccomp filters are run by the layer for syscalls made through libc (`ish_seccomp.c`) |
+| sigreturn keeps the old CF and OF | an emulated ptest or popcnt returned stale CF | the layer's handlers return through `__ish_sigreturn`, which loads the flags with popfl first |
+| one alternate signal stack per process instead of per thread | Go programs (gh, hugo) crash or hang at random: Go preempts goroutines with SIGURG, and handlers on two threads overwrite each other's frames | the login profile sets `GODEBUG=asyncpreemptoff=1`; static Go binaries such as the `go` tool can still crash on other signals |
 
 ## Need a fixed iSH
 
 | bug | effect | status |
 |---|---|---|
-| cmpps is executed as cmppd | wrong results, no crash: numpy, scipy, OpenBLAS | needs iSH |
-| movlhps/movhlps (register forms) read a general register as a memory address | wrong results, no crash: numpy's FFT, and any other code that uses them | needs iSH |
-| shufps/shufpd overwrite the destination while reading it | wrong results for some shuffle masks | needs iSH |
-| sigreturn keeps the old CF and OF | ptest/popcnt emulated in a signal return stale CF | translated sites are right (the thunk sets flags with popf) |
+| cmpps is executed as cmppd, and cmppd compares only the low half | wrong results, no crash: numpy, scipy, node, LLVM (2,195 sites in the test image) | needs iSH; no same-length equivalent, `fix-code -v` counts them |
+| movlhps/movhlps (register forms) read a general register as a memory address | wrong results, no crash: numpy's FFT, OpenBLAS (11,263 sites in the test image) | needs iSH; `fix-code -v` counts them |
+| shufps writes lane 0 before reading lane 1, and with the same register reads lanes it already wrote | wrong results for some masks: OpenBLAS, numpy, scipy, rustc, php (8,970 sites in the test image) | needs iSH; `fix-code -v` counts them |
 | translated code is not invalidated when it is overwritten in place | JITs and self-modifying code see old code | open; the layer maps patched pages instead |
-| no seccomp | OpenSSH 10 `sshd` exits; use dropbear | open |
 | Node.js 26: crashes at startup on upstream master; on build 494 it runs, but npm install aborts in V8 (`Check failed`) and console.log writes nothing to the Linux build's passthrough stdout (a pipe or pty works) | npm unusable | open, not diagnosed; the silent SSE bugs are a likely cause |
-| GCC 15 miscompiles calls with varargs when run inside iSH | C code compiled on the device can be wrong (likely also why the pip C-extension test fails) | needs iSH: with the SSE fixes above applied, GCC 15 compiles the test correctly, so those bugs hit GCC's own code. GCC 10 (Alpine 3.14) is not affected |
 | no /proc/loadavg | procps `uptime`, psutil | open |
 | sigtimedwait does not return pending signals | rare | open |
 | FPU and SSE state not saved across signal handlers | handlers that use floats corrupt the interrupted code | open; the layer's own handler saves xmm0-7 |
