@@ -16,7 +16,7 @@ file	PASS
 less	PASS	
 bc	PASS	
 procps ps	PASS	
-procps uptime	FAIL	no /proc/loadavg in iSH
+procps uptime	PASS	layer makes up /proc/loadavg
 busybox uptime/top	PASS	
 htop	PASS	
 tar gz/bz2/xz/zst	PASS	
@@ -37,9 +37,10 @@ gpg	PASS
 nc listen/connect	PASS	
 socat	PASS	
 dig (no server)	PASS	
-ip addr	FAIL	no netlink route support in iSH
+ip addr	PASS	layer answers netlink route dumps
 lsof	PASS	
-strace	FAIL	no ptrace in iSH
+strace	FAIL	no ptrace in iSH; ish-strace covers musl programs
+ish-strace	PASS	
 vim ex-mode	PASS	
 neovim lua	PASS	
 nano	PASS	
@@ -56,7 +57,7 @@ lua	PASS
 php	PASS	
 tcl	PASS	
 sqlite3	PASS	
-go build+run	FLAKY	slow; near the timeout
+go build+run	FLAKY	go build corrupts its heap or times out in iSH (docs/ish-bugs.md)
 rust cargo build	PASS	
 ripgrep	PASS	
 fd	PASS	

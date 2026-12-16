@@ -1,10 +1,10 @@
 # name<TAB>PASS|FAIL|FLAKY<TAB>note. Update with scripts/update-baseline.sh after a reviewed run.
 threading_timed	PASS	
 concurrent_threads	PASS	
-multiprocessing_default	FAIL	forkserver fd passing loses fds
+multiprocessing_default	PASS	needs the layer's shared futex waits and fd passing fix
 multiprocessing_spawn	FLAKY	
-multiprocessing_fork	FAIL	
-process_pool_executor	FLAKY	hangs at times; forkserver fd passing (docs/ish-bugs.md)
+multiprocessing_fork	PASS	needs the layer's shared futex waits
+process_pool_executor	FLAKY	hung at times before the shared futex fix
 subprocess_basic	PASS	
 asyncio_stack	PASS	
 sockets_select	PASS	
@@ -32,7 +32,7 @@ click_rich_tabulate_tqdm	PASS
 flask_app	PASS	
 django_check	PASS	
 sqlalchemy_orm	PASS	
-psutil_info	FAIL	no /proc/loadavg
+psutil_info	PASS	layer fills /proc statm and stat
 cryptography_lib	PASS	
 bcrypt_lib	PASS	
 paramiko_keys	PASS	

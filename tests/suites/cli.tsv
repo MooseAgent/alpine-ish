@@ -43,6 +43,7 @@ dig (no server)	smoke	no servers could be reached	dig @127.0.0.1 +time=1 +tries=
 ip addr	full	inet	ip addr
 lsof	full	COMMAND	lsof -p $$ | head -2
 strace	full	write	strace -f -e trace=write echo hi
+ish-strace	full	exit_group(	ish-strace /bin/true 2>&1 | grep exit_group
 # --- editors and terminal multiplexers
 vim ex-mode	smoke	ok	printf 'a\nb\n' > v.txt && vim -Es -c '%s/b/c/' -c 'wq' v.txt && grep -q c v.txt && echo ok
 neovim lua	full	42	nvim --headless -c 'lua io.write(tostring(6*7))' -c q
