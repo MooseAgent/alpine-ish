@@ -21,7 +21,7 @@ while IFS= read -r line; do
 	n=$((n + 1))
 	t0=$(date +%s)
 	out=$(timeout -k 5 "$TIMEOUT" "$ROOT/scripts/ish-run.sh" "$r" "$kdir/$n.log" /bin/sh -c \
-		"rm -rf /root/t; mkdir -p /root/t && cd /root/t && { sh -c \"\$1\"; printf '\n__RC=%s\n' \$?; } 2>&1 | cat" _ "$cmd" 2>&1 </dev/null)
+		"rm -rf /root/t; mkdir -p /root/t && cd /root/t && { sh -lc \"\$1\"; printf '\n__RC=%s\n' \$?; } 2>&1 | cat" _ "$cmd" 2>&1 </dev/null)
 	hrc=$?
 	t1=$(date +%s)
 	echo "$name" > "$kdir/$n.name"

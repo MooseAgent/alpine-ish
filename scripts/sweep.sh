@@ -36,7 +36,7 @@ ish_prepare_rootfs "$RFS"
 run() { "$ROOT/scripts/ish-run.sh" "$RFS" "$@"; }
 run /dev/null /bin/sh -c 'cat > /root/sweep-inner.sh' < "$ROOT/tests/sweep-inner.sh"
 # shellcheck disable=SC2086
-timeout 14400 "$ROOT/scripts/ish-run.sh" "$RFS" "$REP/sweep.klog" /bin/sh /root/sweep-inner.sh $pkgs > "$REP/sweep-ish.tsv" 2>/dev/null || true
+timeout 14400 "$ROOT/scripts/ish-run.sh" "$RFS" "$REP/sweep.klog" /bin/sh -l /root/sweep-inner.sh $pkgs > "$REP/sweep-ish.tsv" 2>/dev/null || true
 
 # a slow start can hit the 30 s limit when the machine is busy: start the
 # programs that timed out once more, one at a time
@@ -44,7 +44,7 @@ retry=$(awk -F'\t' '$2 == 137 || $2 == 124 { print $1 }' "$REP/sweep-ish.tsv" | 
 if [ -n "$retry" ]; then
 	log "retrying: $retry"
 	# shellcheck disable=SC2086
-	timeout 3600 "$ROOT/scripts/ish-run.sh" "$RFS" /dev/null /usr/bin/env SWEEP_TIMEOUT=120 /bin/sh /root/sweep-inner.sh --paths $retry > "$REP/sweep-retry.tsv" 2>/dev/null || true
+	timeout 3600 "$ROOT/scripts/ish-run.sh" "$RFS" /dev/null /usr/bin/env SWEEP_TIMEOUT=120 /bin/sh -l /root/sweep-inner.sh --paths $retry > "$REP/sweep-retry.tsv" 2>/dev/null || true
 	awk -F'\t' 'NR == FNR { r[$1] = $2; next } { if ($1 in r) $2 = r[$1]; print $1 "\t" $2 }' \
 		"$REP/sweep-retry.tsv" "$REP/sweep-ish.tsv" > "$REP/sweep-ish.tsv.new" && mv "$REP/sweep-ish.tsv.new" "$REP/sweep-ish.tsv"
 fi
