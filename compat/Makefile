@@ -36,7 +36,7 @@ blob_data.o: blob.bin
 patch-libc: patch-libc.c ish_blob.h blob_syms.h blob_data.o
 	$(CC) $(CFLAGS) -static -Wall -Wextra -o $@ patch-libc.c blob_data.o
 
-fix-code: fix-code.c x86len.h
+fix-code: fix-code.c x86len.h ish_abi.h ish_insn.h
 	$(CC) $(CFLAGS) -static -Wall -Wextra -o $@ fix-code.c
 
 entry.o ish_vsyscall.o ish_traps_s.o: %.o: %.s

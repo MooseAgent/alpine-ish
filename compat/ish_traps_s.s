@@ -102,6 +102,30 @@ __ish_sigreturn:
 # where copy holds the original instruction bytes. The thunk builds the
 # register array of a signal context, runs the same emulation on the
 # copy, writes the registers and flags back and returns to next_ip.
+# Entry for fix-code's stubs (K_EMU in fix-code.c). A stub does
+#   pushfl; push %eax; movl $ISH_EMU_CALL,%eax; call *%gs:16
+#   .byte n; <the instruction, n bytes>
+# and __ish_vsyscall jumps here with (%esp) = &n, 4(%esp) = eax and
+# 8(%esp) = eflags as the program had them. Make __ish_xlat_thunk's
+# frame of them: (%esp) = copy, 4(%esp) = the address after the copy,
+# every register and the flags as the program had them.
+.global __ish_static_emu
+.hidden __ish_static_emu
+.type __ish_static_emu,@function
+__ish_static_emu:
+	xchgl %ecx,(%esp)       # ecx = &n; (%esp) = ecx
+	movzbl (%ecx),%eax
+	leal 1(%ecx,%eax),%eax  # after the copy
+	leal 1(%ecx),%ecx       # the copy
+	xchgl %eax,8(%esp)      # 8(%esp) = after the copy; eax = eflags
+	pushl %eax
+	popfl
+	movl 4(%esp),%eax
+	movl %ecx,4(%esp)       # 4(%esp) = the copy
+	popl %ecx
+	jmp __ish_xlat_thunk
+.size __ish_static_emu,.-__ish_static_emu
+
 .global __ish_xlat_thunk
 .hidden __ish_xlat_thunk
 .type __ish_xlat_thunk,@function

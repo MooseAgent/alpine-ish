@@ -9,12 +9,13 @@
 # the C fixup __ish_fix(r, nr, a1..a6), which may emulate it.
 
 .text
+	.long 0x15c0ab01        # ISH_ABI_MARK (ish_abi.h): fix-code's stubs check it
 .global __ish_vsyscall
 .hidden __ish_vsyscall
 .type __ish_vsyscall,@function
 __ish_vsyscall:
 	cmpl $512,%eax
-	jae 3f
+	jae 6f
 	.byte 0x80,0xb8         # cmpb $0,__ish_skip(%eax): the address is
 .global __ish_skip_ref1        # written here by __ish_entry
 .hidden __ish_skip_ref1
@@ -55,6 +56,9 @@ __ish_skip_ref1:
 	popl %ebx
 	addl $4,%esp
 	ret
+6:	cmpl $0x15c0de5e,%eax   # ISH_EMU_CALL from a fix-code stub
+	je __ish_static_emu
+	jmp 3b
 .size __ish_vsyscall,.-__ish_vsyscall
 
 # long __ish_raw(long nr, long a1, ..., long a6): plain int $0x80.

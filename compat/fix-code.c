@@ -53,9 +53,11 @@
 #include <time.h>
 #include <unistd.h>
 #include "x86len.h"
+#include "ish_abi.h"
+#include "ish_insn.h"
 
-enum { K_SHUFPD, K_MOVLHPS, K_MOVHLPS, K_SHUFPS, K_CMPPS, K_CMPPD, NKIND };
-static const char *kind_name[NKIND] = { "shufpd", "movlhps", "movhlps", "shufps", "cmpps", "cmppd" };
+enum { K_SHUFPD, K_MOVLHPS, K_MOVHLPS, K_SHUFPS, K_CMPPS, K_CMPPD, K_EMU, NKIND };
+static const char *kind_name[NKIND] = { "shufpd", "movlhps", "movhlps", "shufps", "cmpps", "cmppd", "emulated" };
 static int dry, verbose, recursive;
 static struct timespec since;
 static int have_since;
@@ -83,6 +85,7 @@ struct img {
 	const Elf32_Shdr *sh;
 	unsigned got;               /* .got.plt (or .got) address: base of @GOTOFF */
 	int has_stubs;              /* already has our stub segment */
+	int dynamic;                /* runs with musl's shared libc, so with the layer */
 };
 struct sect { unsigned va, off, size; };
 
@@ -131,6 +134,16 @@ static void img_init(struct img *f, unsigned char *m, size_t size)
 		if (f->ph[i].p_type == PT_LOAD && f->ph[i].p_offset + 8 <= size && f->ph[i].p_filesz >= 8
 		    && !memcmp(m + f->ph[i].p_offset, STUB_MAGIC, 8))
 			f->has_stubs = 1;
+	/* dynamic: an interpreter, or a library that needs others (musl's
+	 * libc among them); static and static-pie files have neither */
+	for (unsigned i = 0; i < f->eh->e_phnum; i++) {
+		const Elf32_Phdr *p = &f->ph[i];
+		if (p->p_type == PT_INTERP) f->dynamic = 1;
+		if (p->p_type != PT_DYNAMIC || p->p_offset + (size_t)p->p_filesz > size) continue;
+		const Elf32_Dyn *d = (const void *)(m + p->p_offset);
+		for (unsigned j = 0; j < p->p_filesz / sizeof *d && d[j].d_tag != DT_NULL; j++)
+			if (d[j].d_tag == DT_NEEDED) f->dynamic = 1;
+	}
 }
 
 /* executable code to look at: SHF_EXECINSTR sections, else PF_X segments
@@ -160,7 +173,7 @@ static long read_enc(const unsigned char *p, const unsigned char *end, int enc, 
 {
 	long v;
 	switch (enc & 0x0f) {
-	case 0x03: case 0x0b: if (p + 4 > end) return -1; memcpy(out, p, 4); v = 4; break; /* udata4, sdata4 */
+	case 0x00: case 0x03: case 0x0b: if (p + 4 > end) return -1; memcpy(out, p, 4); v = 4; break; /* absptr, udata4, sdata4 */
 	case 0x02: case 0x0a: if (p + 2 > end) return -1; *out = enc & 8 ? (unsigned)(int16_t)(p[0] | p[1] << 8) : (unsigned)(p[0] | p[1] << 8); v = 2; break;
 	default: return -1;
 	}
@@ -173,9 +186,52 @@ static long read_enc(const unsigned char *p, const unsigned char *end, int enc, 
 	return v;
 }
 
-static void add_anchors(const struct img *f, uvec *a)
+static unsigned uleb(const unsigned char **pp, const unsigned char *end)
 {
-	/* .eh_frame_hdr's sorted table: one entry per FDE (function) */
+	unsigned v = 0, sh = 0;
+	while (*pp < end) {
+		unsigned c = *(*pp)++;
+		if (sh < 32) v |= (c & 0x7f) << sh;
+		sh += 7;
+		if (!(c & 0x80)) break;
+	}
+	return v;
+}
+
+/* the pointer encoding of a CIE's FDEs ('R' in its augmentation) */
+static int cie_enc(const struct img *f, long off)
+{
+	const unsigned char *end = f->m + f->size, *p = f->m + off;
+	if (off < 0 || p + 9 > end) return -1;
+	unsigned len, id;
+	memcpy(&len, p, 4), memcpy(&id, p + 4, 4);
+	if (len == 0xffffffff || id != 0 || p + 4 + len > end) return -1;
+	end = p + 4 + len;
+	unsigned version = p[8];
+	const char *aug = (const char *)p + 9;
+	const unsigned char *q = memchr(aug, 0, end - (const unsigned char *)aug);
+	if (!q) return -1;
+	q++;
+	uleb(&q, end), uleb(&q, end);                  /* code, data alignment */
+	if (version == 1) q++; else uleb(&q, end);    /* return register */
+	if (aug[0] != 'z') return 0;
+	uleb(&q, end);
+	for (const char *c = aug + 1; *c && q < end; c++)
+		switch (*c) {
+		case 'R': return *q;
+		case 'L': q++; break;
+		case 'P': { unsigned enc = *q++; q += (enc & 0x0f) == 0x02 || (enc & 0x0f) == 0x0a ? 2 : 4; break; }
+		case 'S': case 'B': break;
+		default: return -1;
+		}
+	return 0;
+}
+
+/* Function starts, to decode from: every FDE (from .eh_frame_hdr's sorted
+ * table) and every function symbol. FDEs and sized symbols also give
+ * exact [start, end) ranges; code there is known to be code. */
+static void add_anchors(const struct img *f, uvec *a, uvec *rs)
+{
 	for (unsigned i = 0; i < f->eh->e_phnum; i++) {
 		if (f->ph[i].p_type != PT_GNU_EH_FRAME) continue;
 		long off = va2off(f, f->ph[i].p_vaddr);
@@ -188,17 +244,31 @@ static void add_anchors(const struct img *f, uvec *a)
 		p += k;
 		if ((k = read_enc(p, end, h[2], hva + (p - h), hva, &count)) < 0) break;
 		p += k;
+		long last_cie = -1;
+		int enc = -1;
 		for (unsigned j = 0; j < count; j++) {
-			unsigned loc, fde;
+			unsigned loc, fde, len, b, r;
 			if ((k = read_enc(p, end, h[3], hva + (p - h), hva, &loc)) < 0) break;
 			p += k;
 			if ((k = read_enc(p, end, h[3], hva + (p - h), hva, &fde)) < 0) break;
 			p += k;
 			PUSH(*a, loc);
+			long fo = va2off(f, fde);
+			if (fo < 0 || fo + 16 > (long)f->size) continue;
+			int32_t cie;
+			memcpy(&len, f->m + fo, 4), memcpy(&cie, f->m + fo + 4, 4);
+			if (len == 0xffffffff || !cie) continue;
+			long co = fo + 4 - cie;
+			if (co != last_cie) last_cie = co, enc = cie_enc(f, co);
+			if (enc < 0) continue;
+			const unsigned char *q = f->m + fo + 8;
+			if ((k = read_enc(q, end, enc, fde + 8, 0, &b)) < 0 || b != loc) continue;
+			if (read_enc(q + k, end, enc & 0x0f, 0, 0, &r) < 0 || !r) continue;
+			PUSH(*rs, loc);
+			PUSH(*rs, loc + r);
 		}
 		break;
 	}
-	/* function symbols (hand-written assembly often has no CFI) */
 	if (f->sh)
 		for (unsigned i = 0; i < f->eh->e_shnum; i++) {
 			const Elf32_Shdr *s = &f->sh[i];
@@ -207,8 +277,13 @@ static void add_anchors(const struct img *f, uvec *a)
 				continue;
 			const Elf32_Sym *sym = (const void *)(f->m + s->sh_offset);
 			for (unsigned j = 0; j < s->sh_size / sizeof *sym; j++)
-				if (ELF32_ST_TYPE(sym[j].st_info) == STT_FUNC && sym[j].st_shndx != SHN_UNDEF && sym[j].st_value)
+				if (ELF32_ST_TYPE(sym[j].st_info) == STT_FUNC && sym[j].st_shndx != SHN_UNDEF && sym[j].st_value) {
 					PUSH(*a, sym[j].st_value);
+					if (sym[j].st_size) {
+						PUSH(*rs, sym[j].st_value);
+						PUSH(*rs, sym[j].st_value + sym[j].st_size);
+					}
+				}
 		}
 }
 
@@ -230,9 +305,25 @@ static int is_indirect_jmp(const unsigned char *p, const struct x86_insn *d)
 	return d->map == 0 && d->op == 0xff && ((p[d->modrm_at] >> 3) & 7) == 4;
 }
 
+/* iSH lacks it and the layer emulates it (ish_insn.h, from the probe) */
+static int emulated(const unsigned char *p, const struct x86_insn *d)
+{
+	if (d->map < 1 || d->map > 3 || !d->modrm_at || d->npfx > 1) return 0;
+	unsigned pi = 0;
+	if (d->npfx) switch (p[0]) {
+		case 0x66: pi = 1; break;
+		case 0xf2: pi = 2; break;
+		case 0xf3: pi = 3; break;
+		default: return 0;
+		}
+	unsigned form = (p[d->modrm_at] >> 6) != 3;
+	return (ish_emulated[d->map - 1][pi][form][d->op >> 5] >> (d->op & 31)) & 1;
+}
+
 /* the wrong forms; -1 for anything else */
 static int classify(const unsigned char *p, const struct x86_insn *d)
 {
+	if (emulated(p, d)) return K_EMU;
 	if (d->map != 1 || !d->modrm_at) return -1;
 	/* only a plain 66 prefix, or none: other prefixes are not expected
 	 * on these and are left alone */
@@ -351,6 +442,24 @@ static int emit_fix(struct buf *b, const unsigned char *p, const struct x86_insn
 		E(0x0f, 0x10, 0x04 | x << 3, 0x24);                /* movups (%esp),x */
 		E(0x8d, 0x64, 0x24, 0x30);                         /* lea 48(%esp),%esp */
 		return 0;
+	case K_EMU: {
+		/* ask the layer to emulate it: __ish_vsyscall sends ISH_EMU_CALL
+		 * to __ish_static_emu, which runs the copy after the call and
+		 * returns past it. Without the layer (another libc, a real CPU),
+		 * %gs:16 holds something else and the instruction runs as is. */
+		unsigned n = d->len, back = 5 + 7 + 1 + n + 2;
+		uint32_t mark = ISH_ABI_MARK, call = ISH_EMU_CALL;
+		E(0x9c, 0x50);                                     /* pushfl; push %eax */
+		E(0x65, 0xa1, 0x10, 0, 0, 0);                      /* mov %gs:16,%eax */
+		E(0x81, 0x78, 0xfc); emit(b, &mark, 4);            /* cmpl $mark,-4(%eax) */
+		E(0x75, back);                                     /* jne 1f */
+		E(0xb8); emit(b, &call, 4);                        /* mov $ISH_EMU_CALL,%eax */
+		E(0x65, 0xff, 0x15, 0x10, 0, 0, 0);                /* call *%gs:16 */
+		E(n); emit(b, p, n);                               /* the instruction, emulated */
+		E(0xeb, 2 + n);                                    /* jmp 2f */
+		E(0x58, 0x9d); emit(b, p, n);                      /* 1: pop %eax; popfl; the instruction */
+		return 0;                                          /* 2: */
+	}
 	case K_CMPPS:
 		E(0x8d, 0x64, 0x24, 0xc0);                         /* lea -64(%esp),%esp */
 		E(0x0f, 0x11, 0x04 | x << 3, 0x24);
@@ -391,7 +500,7 @@ struct site {              /* one patch: [va, va+len) becomes jmp stub, or same-
 	int inplace;           /* same-length rewrite */
 	unsigned region;
 };
-struct region { unsigned start, end; int indirect; VEC(struct insn) ins; };
+struct region { unsigned start, end; int indirect, exact; VEC(struct insn) ins; };
 
 struct plan {
 	VEC(struct region) reg;
@@ -410,6 +519,10 @@ static unsigned next_anchor(const unsigned *a, size_t n, unsigned va, unsigned *
 
 static void decode_region(const struct img *f, const struct sect *s, struct region *r, struct plan *pl)
 {
+	/* a call into the layer needs the layer (a dynamic file) and code
+	 * known to be code: one byte pattern in 256 asks for it, so a guess
+	 * in data embedded in hand-written assembly would be likely */
+	int emu_ok = f->dynamic && r->exact;
 	struct x86_insn d;
 	unsigned va = r->start;
 	while (va < r->end && va < s->va + s->size) {
@@ -421,7 +534,8 @@ static void decode_region(const struct img *f, const struct sect *s, struct regi
 		if (is_branch(p, &d)) in.flags |= F_BRANCH;
 		if (is_indirect_jmp(p, &d)) in.flags |= F_INDIRECT, r->indirect = 1;
 		int k = classify(p, &d);
-		if (k >= 0) in.kind = k, pl->found[k]++;
+		if (k >= 0) pl->found[k]++;
+		if (k >= 0 && (k != K_EMU || emu_ok)) in.kind = k;
 		PUSH(r->ins, in);
 		va += len;
 	}
@@ -458,6 +572,13 @@ static int cmp_site(const void *a, const void *b)
 {
 	const struct site *x = a, *y = b;
 	return x->va < y->va ? -1 : x->va > y->va;
+}
+
+static int in_code(const struct sect *secs, size_t nsec, unsigned va)
+{
+	for (size_t i = 0; i < nsec; i++)
+		if (va - secs[i].va < secs[i].size) return 1;
+	return 0;
 }
 
 /* drop stub sites some branch, jump table or address in data may enter */
@@ -523,11 +644,31 @@ static void prune_targets(const struct img *f, const struct sect *secs, size_t n
 			else continue;
 			if (range_hit(pl, t)) PUSH(bad, t);
 		}
-	/* a function with an indirect jump: read its jump tables. A table is
-	 * found from the displacement of a memory operand in the function
-	 * (absolute, @GOTOFF, or relative to the table itself); its entries
-	 * are read while they point into the function. If none is found,
-	 * the targets are unknown and the function keeps no stub site. */
+	/* code addresses in data: jump tables (GCC's hold @GOTOFF values) and
+	 * pointers to labels. Every word of the non-code sections is taken as
+	 * one, absolute and @GOTOFF: tables of any function, including those
+	 * never decoded, may point into a stub's range (a .cold part). */
+	if (f->sh)
+		for (unsigned i = 0; i < f->eh->e_shnum; i++) {
+			const Elf32_Shdr *sc = &f->sh[i];
+			if (sc->sh_type != SHT_PROGBITS || (sc->sh_flags & SHF_EXECINSTR) || !(sc->sh_flags & SHF_ALLOC)
+			    || sc->sh_offset + (size_t)sc->sh_size > f->size)
+				continue;
+			const unsigned char *p = f->m + sc->sh_offset;
+			for (unsigned j = 0; j + 4 <= sc->sh_size; j += 4) {
+				unsigned w, g;
+				memcpy(&w, p + j, 4);
+				g = f->got + w;
+				if (w - lo_va < hi_va - lo_va && range_hit(pl, w)) PUSH(bad, w);
+				if (f->got && g - lo_va < hi_va - lo_va && range_hit(pl, g)) PUSH(bad, g);
+			}
+		}
+	/* a function with an indirect jump needs a table we can read, found
+	 * from the displacement of one of its memory operands (absolute or
+	 * @GOTOFF, entries absolute, @GOTOFF or relative to the table, and
+	 * pointing at code). Table-relative entries are not in the scan
+	 * above, so those are checked here. Without a table, the jump's
+	 * targets are unknown and the function keeps no stub site. */
 	for (size_t r = 0; r < pl->reg.n; r++) {
 		const struct region *R = &pl->reg.v[r];
 		if (!R->indirect) continue;
@@ -546,16 +687,17 @@ static void prune_targets(const struct img *f, const struct sect *secs, size_t n
 			for (int b = 0; b < 2; b++) {
 				long off = va2off(f, bases[b]);
 				if (off < 0) continue;
-				for (long j = 0; j < 4096 && off + 4 * (j + 1) <= (long)f->size; j++) {
+				long j = 0;
+				for (; j < 4096 && off + 4 * (j + 1) <= (long)f->size; j++) {
 					unsigned w, t = 0;
 					memcpy(&w, f->m + off + 4 * j, 4);
 					unsigned c[3] = { w, f->got + w, bases[b] + w };
 					for (int z = 0; z < 3 && !t; z++)
-						if (c[z] >= R->start && c[z] < R->end) t = c[z];
+						if (in_code(secs, nsec, c[z])) t = c[z];
 					if (!t) break;
-					found = 1;
 					if (range_hit(pl, t)) PUSH(bad, t);
 				}
+				found |= j >= 2;
 			}
 		}
 		if (!found) {
@@ -580,9 +722,23 @@ static void prune_targets(const struct img *f, const struct sect *secs, size_t n
 
 /* whether bytes 0F xx ... at q could be a wrong instruction, if an
  * instruction started there (a superset; decoding decides) */
+static unsigned char emu_any[3][32];   /* opcode emulated with some prefix or form */
+static void init_emu_any(void)
+{
+	for (int m = 0; m < 3; m++)
+		for (int p = 0; p < 4; p++)
+			for (int f = 0; f < 2; f++)
+				for (int w = 0; w < 8; w++)
+					for (int bit = 0; bit < 32; bit++)
+						if (ish_emulated[m][p][f][w] >> bit & 1) emu_any[m][(w * 32 + bit) >> 3] |= 1 << (bit & 7);
+}
+static int emu_any_has(int m, unsigned op) { return emu_any[m][op >> 3] >> (op & 7) & 1; }
+
 static int maybe_wrong(const unsigned char *q, const unsigned char *end)
 {
 	unsigned b = q[1];
+	if (b == 0x38 || b == 0x3a) return q + 2 < end && emu_any_has(b == 0x38 ? 1 : 2, q[2]);
+	if (emu_any_has(0, b)) return 1;
 	if (b == 0x12 || b == 0x16) return q + 2 < end && q[2] >= 0xc0;   /* register forms only */
 	if (b != 0xc6 && b != 0xc2) return 0;
 	if (q + 3 >= end) return 0;
@@ -597,8 +753,27 @@ static int maybe_wrong(const unsigned char *q, const unsigned char *end)
 	    || (same && (((s2 == 0 || s3 == 0) && s0 != 0) || ((s2 == 1 || s3 == 1) && s1 != 1)));
 }
 
+/* the exact range (FDE or sized symbol) holding va, if any: the
+ * innermost of those starting at or before va */
+static int exact_range(const uvec *rs, unsigned va, unsigned *start, unsigned *end)
+{
+	size_t lo = 0, hi = rs->n / 2;
+	while (lo < hi) { size_t mid = (lo + hi) / 2; if (rs->v[2 * mid] <= va) lo = mid + 1; else hi = mid; }
+	for (size_t i = lo; i-- > 0 && i + 8 >= lo; )   /* a few back: nested symbols */
+		if (va < rs->v[2 * i + 1]) { *start = rs->v[2 * i], *end = rs->v[2 * i + 1]; return 1; }
+	return 0;
+}
+
+/* a branch a stub can carry: a near jump or conditional jump (re-encoded
+ * with a 32-bit offset to the same target), or a return */
+static int movable_branch(const unsigned char *p)
+{
+	return (p[0] >= 0x70 && p[0] <= 0x7f) || p[0] == 0xeb || p[0] == 0xe9 || p[0] == 0xc3 || p[0] == 0xc2
+	    || (p[0] == 0x0f && (p[1] & 0xf0) == 0x80);
+}
+
 /* the sites of one decoded region */
-static void plan_region(struct plan *pl, unsigned ri, const struct region *r)
+static void plan_region(const struct img *f, struct plan *pl, unsigned ri, const struct region *r)
 {
 	PUSH(pl->reg, *r);
 	const struct region *R = &pl->reg.v[ri];
@@ -610,11 +785,16 @@ static void plan_region(struct plan *pl, unsigned ri, const struct region *r)
 			PUSH(pl->sites, st);
 			continue;
 		}
-		/* take following straight-line instructions up to 5 bytes */
+		/* take following straight-line instructions up to 5 bytes; a
+		 * branch can be the last one */
 		unsigned len = in->len, n = 1;
-		while (len < 5 && k + n < R->ins.n && !(R->ins.v[k + n].flags & F_BRANCH)
-		       && R->ins.v[k + n].va == in->va + len)
-			len += R->ins.v[k + n].len, n++;
+		while (len < 5 && k + n < R->ins.n && R->ins.v[k + n].va == in->va + len) {
+			const struct insn *nx = &R->ins.v[k + n];
+			int br = nx->flags & F_BRANCH;
+			if (br && !movable_branch(f->m + nx->off)) break;
+			len += nx->len, n++;
+			if (br) break;
+		}
 		if (len < 5) continue;
 		struct site st = { in->va, in->off, len, (unsigned)k, n, 0, ri };
 		PUSH(pl->sites, st);
@@ -626,10 +806,11 @@ static void plan_file(const struct img *f, struct plan *pl)
 {
 	struct sect secs[64];
 	size_t nsec = code_ranges(f, secs, 64);
-	uvec anc = {0};
-	add_anchors(f, &anc);
+	uvec anc = {0}, rs = {0};
+	add_anchors(f, &anc, &rs);
 	for (size_t i = 0; i < nsec; i++) PUSH(anc, secs[i].va);
 	qsort(anc.v, anc.n, sizeof *anc.v, cmp_u32);
+	qsort(rs.v, rs.n / 2, 2 * sizeof *rs.v, cmp_u32);   /* pairs, by start */
 
 	for (size_t i = 0; i < nsec; i++) {
 		const struct sect *s = &secs[i];
@@ -642,12 +823,13 @@ static void plan_file(const struct img *f, struct plan *pl)
 				unsigned va = s->va + (q - p), start;
 				if (va < last_end) continue;   /* region already decoded */
 				unsigned rend = next_anchor(anc.v, anc.n, va, &start);
+				int exact = exact_range(&rs, va, &start, &rend);
 				if (start < s->va) start = s->va;
 				if (rend > s->va + s->size) rend = s->va + s->size;
-				struct region r = { start, rend, 0, {0} };
+				struct region r = { start, rend, 0, exact, {0} };
 				decode_region(f, s, &r, pl);
 				last_end = rend;
-				plan_region(pl, pl->reg.n, &r);
+				plan_region(f, pl, pl->reg.n, &r);
 		}
 	}
 	prune_targets(f, secs, nsec, pl);
@@ -657,7 +839,7 @@ static void plan_file(const struct img *f, struct plan *pl)
 		for (unsigned j = 0; j < s->n; j++)
 			if (R->ins.v[s->first + j].kind != 0xff) pl->fixed[R->ins.v[s->first + j].kind]++;
 	}
-	free(anc.v);
+	free(anc.v), free(rs.v);
 }
 
 /* ---------- writing ---------- */
@@ -673,6 +855,25 @@ static int pwrite_all(int fd, const void *b, size_t n, off_t off)
 	return 0;
 }
 
+/* a branch taken into a stub at address at: same target, 32-bit offset */
+static void emit_branch(struct buf *b, const unsigned char *p, unsigned va, unsigned at)
+{
+	int32_t rel;
+	unsigned t;
+	if (p[0] == 0xc3 || p[0] == 0xc2) { emit(b, p, p[0] == 0xc3 ? 1 : 3); return; }
+	if (p[0] == 0x0f) { memcpy(&rel, p + 2, 4); t = va + 6 + rel; }
+	else if (p[0] == 0xe9) { memcpy(&rel, p + 1, 4); t = va + 5 + rel; }
+	else t = va + 2 + (int8_t)p[1];
+	if (p[0] == 0xe9 || p[0] == 0xeb) {
+		rel = (int32_t)(t - (at + 5));
+		E(0xe9);
+	} else {
+		rel = (int32_t)(t - (at + 6));
+		E(0x0f, 0x80 | ((p[0] == 0x0f ? p[1] : p[0]) & 0x0f));
+	}
+	emit(b, &rel, 4);
+}
+
 /* stub segment: placed after every other segment, page aligned in the
  * file and in memory; uses the PT_NOTE program header (only tools read
  * notes), which must come after the first PT_LOAD (iSH takes AT_PHDR's
@@ -680,7 +881,7 @@ static int pwrite_all(int fd, const void *b, size_t n, off_t off)
 static int build(const struct img *f, struct plan *pl, struct buf *stubs, struct buf *patches,
                  Elf32_Phdr *newph, unsigned *phidx, size_t *stub_off)
 {
-	unsigned maxva = 0, first_load = ~0u, note = ~0u;
+	unsigned maxva = 0, first_load = ~0u, note = ~0u, seg = ~0u;
 	int any_stub = 0;
 	for (size_t i = 0; i < pl->sites.n; i++) any_stub |= !pl->sites.v[i].inplace;
 	for (unsigned i = 0; i < f->eh->e_phnum; i++) {
@@ -688,12 +889,17 @@ static int build(const struct img *f, struct plan *pl, struct buf *stubs, struct
 		if (p->p_type == PT_LOAD) {
 			if (first_load == ~0u) first_load = i;
 			if (p->p_vaddr + p->p_memsz > maxva) maxva = p->p_vaddr + p->p_memsz;
+			if (p->p_filesz >= 8 && !memcmp(f->m + p->p_offset, STUB_MAGIC, 8)) seg = i;
 		}
 		if (p->p_type == PT_NOTE && note == ~0u && first_load != ~0u) note = i;
 	}
-	unsigned base = (maxva + 0xfff) & ~0xfffu;
-	*stub_off = (f->size + 0xfff) & ~(size_t)0xfff;
-	if (any_stub && (note == ~0u || f->has_stubs)) {
+	/* stubs added by an earlier run are at the end of the file and of the
+	 * address space: new ones extend that segment */
+	const Elf32_Phdr *old = seg != ~0u ? &f->ph[seg] : 0;
+	int grow = old && old->p_offset + old->p_filesz == f->size && old->p_vaddr + old->p_memsz == maxva;
+	unsigned base = grow ? old->p_vaddr + old->p_filesz : (maxva + 0xfff) & ~0xfffu;
+	*stub_off = grow ? f->size : (f->size + 0xfff) & ~(size_t)0xfff;
+	if (any_stub && !grow && (note == ~0u || f->has_stubs)) {
 		/* no slot (or stubs added before): keep same-length fixes only */
 		size_t w = 0;
 		for (size_t i = 0; i < pl->sites.n; i++)
@@ -706,7 +912,7 @@ static int build(const struct img *f, struct plan *pl, struct buf *stubs, struct
 		pl->sites.n = w;
 		any_stub = 0;
 	}
-	if (any_stub) emit(stubs, STUB_MAGIC, 8);
+	if (any_stub && !grow) emit(stubs, STUB_MAGIC, 8);
 	for (size_t i = 0; i < pl->sites.n; i++) {
 		const struct site *s = &pl->sites.v[i];
 		const struct region *R = &pl->reg.v[s->region];
@@ -723,7 +929,8 @@ static int build(const struct img *f, struct plan *pl, struct buf *stubs, struct
 				const unsigned char *p = f->m + in->off;
 				struct x86_insn d;
 				x86_insn(p, in->len, &d);
-				if (in->kind == 0xff || emit_fix(stubs, p, &d, in->kind) < 0) emit(stubs, p, in->len);
+				if (in->flags & F_BRANCH) emit_branch(stubs, p, in->va, base + stubs->n);
+				else if (in->kind == 0xff || emit_fix(stubs, p, &d, in->kind) < 0) emit(stubs, p, in->len);
 			}
 			int32_t back = (int32_t)(s->va + s->len - (base + stubs->n + 5));
 			emit(stubs, (const unsigned char[]){ 0xe9 }, 1);
@@ -738,7 +945,11 @@ static int build(const struct img *f, struct plan *pl, struct buf *stubs, struct
 		emit(patches, one.v, one.n);
 		free(one.v);
 	}
-	if (any_stub) {
+	if (any_stub && grow) {
+		*phidx = seg;
+		*newph = *old;
+		newph->p_filesz += stubs->n, newph->p_memsz += stubs->n;
+	} else if (any_stub) {
 		*phidx = note;
 		*newph = (Elf32_Phdr){ PT_LOAD, (Elf32_Off)*stub_off, base, base, (Elf32_Word)stubs->n, (Elf32_Word)stubs->n,
 		                       PF_R | PF_X, 0x1000 };
@@ -944,6 +1155,7 @@ int main(int argc, char **argv)
 	const char *stamp = 0;
 	int i = 1;
 	if (argc == 3 && !strcmp(argv[1], "--list")) return list(argv[2]);
+	init_emu_any();
 	for (; i < argc && argv[i][0] == '-'; i++) {
 		if (!strcmp(argv[i], "-n")) dry = 1;
 		else if (!strcmp(argv[i], "-v")) verbose = 1;
