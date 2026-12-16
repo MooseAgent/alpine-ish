@@ -29,11 +29,13 @@ hidden void __ish_jit_map(long, long, unsigned long, unsigned long, long);
  * returns 0 for MADV_DONTNEED without discarding anything, see
  * emu_dontneed), timer_create (259: iSH accepts SIGEV_SIGNAL but never
  * fires it), open and openat (5, 295: some /proc files, see
- * ish_views.c), and mmap2, mprotect and munmap (192, 125, 91: writable
- * and executable memory, see ish_traps.c). __ish_vsyscall and __ish_cp_pre skip the real call for these
+ * ish_views.c), mmap2, mprotect and munmap (192, 125, 91: writable and
+ * executable memory, see ish_traps.c), and futex and futex_time64 (240,
+ * 422: see futex_wait). __ish_vsyscall and __ish_cp_pre skip the real call for these
  * and pass -ENOSYS. */
 static int nnp;
-hidden unsigned char __ish_skip[512] = { [5] = 1, [91] = 1, [125] = 1, [174] = 1, [192] = 1, [219] = 1, [259] = 1, [295] = 1 };
+hidden unsigned char __ish_skip[512] = { [5] = 1, [91] = 1, [125] = 1, [174] = 1, [192] = 1, [219] = 1,
+                                        [240] = 1, [259] = 1, [295] = 1, [422] = 1 };
 
 /* i386 syscall numbers (fixed ABI). */
 #define NR_open                 5
@@ -187,6 +189,21 @@ static int wake_op_cmp(int old, int cmp, int arg)
 	return 0;
 }
 
+/* iSH keys futexes by process and address, so a wakeup from another
+ * process never reaches a waiter on shared memory: Python's
+ * multiprocessing (named semaphores) and process-shared pthread objects
+ * hung. A shared wait (no FUTEX_PRIVATE) therefore lasts at most 10 ms
+ * and then reports a wakeup, which every futex user must tolerate: it
+ * checks the value again and waits again. */
+static long futex_wait(volatile int *uaddr, int priv, int val, const struct ts32 *rel)
+{
+	if (priv) return R(NR_futex, uaddr, FUTEX_WAIT|priv, val, rel, 0, 0);
+	struct ts32 cap = { 0, 10000000 };
+	int capped = !rel || rel->s > 0 || rel->ns > cap.ns;
+	long r = R(NR_futex, uaddr, FUTEX_WAIT, val, capped ? &cap : rel, 0, 0);
+	return r == -ETIMEDOUT && capped ? 0 : r;
+}
+
 static long emu_futex(int is64, volatile int *uaddr, int op, int val, long t,
                       volatile int *uaddr2, int val3)
 {
@@ -199,7 +216,7 @@ static long emu_futex(int is64, volatile int *uaddr, int op, int val, long t,
 	case FUTEX_WAIT:
 	case FUTEX_WAIT_BITSET:
 		if (cmd == FUTEX_WAIT_BITSET && !val3) return -EINVAL;
-		if (!t) return R(NR_futex, uaddr, FUTEX_WAIT|priv, val, 0, 0, 0);
+		if (!t) return futex_wait(uaddr, priv, val, 0);
 		if (is64) { s = ((struct ts64 *)t)->s; ns = ((struct ts64 *)t)->ns; }
 		else { s = ((struct ts32 *)t)->s; ns = ((struct ts32 *)t)->ns; }
 		if (ns < 0 || ns >= 1000000000 || s < 0) return -EINVAL;
@@ -212,7 +229,7 @@ static long emu_futex(int is64, volatile int *uaddr, int op, int val, long t,
 			ts_sub(&rel, s, ns, &now);
 			if (rel.s < 0 || (rel.s == 0 && rel.ns == 0)) return -ETIMEDOUT;
 		}
-		return R(NR_futex, uaddr, FUTEX_WAIT|priv, val, &rel, 0, 0);
+		return futex_wait(uaddr, priv, val, &rel);
 	case FUTEX_WAKE:
 	case FUTEX_WAKE_BITSET:
 		if (cmd == FUTEX_WAKE_BITSET && !val3) return -EINVAL;
@@ -399,15 +416,15 @@ long __ish_fix(long r, long nr, long a, long b, long c, long d, long e, long f)
 
 	case NR_futex:
 	case NR_futex_time64:
-		/* futex_time64 is a silent stub in iSH; plain futex fails
-		 * with ENOSYS for every op beyond WAIT/WAKE/REQUEUE. */
+		/* futex_time64 is missing in iSH; plain futex fails with
+		 * ENOSYS for every op beyond WAIT/WAKE/REQUEUE. Both are in
+		 * __ish_skip: every call comes here first (see futex_wait);
+		 * the ops iSH has go straight through. */
 		if (r != -ENOSYS) return r;
-		/* After the first ENOSYS every futex call comes here first;
-		 * pass the ops iSH has straight through. */
-		__ish_skip[nr] = 1;
 		x = b & 127;
-		if (nr == NR_futex && (x == FUTEX_WAKE || x == FUTEX_REQUEUE
-		    || (x == FUTEX_WAIT && !(b & FUTEX_CLOCK_RT))))
+		if (nr == NR_futex && x == FUTEX_WAIT && !(b & FUTEX_CLOCK_RT))
+			return futex_wait((volatile int *)a, b & FUTEX_PRIVATE, c, (struct ts32 *)d);
+		if (nr == NR_futex && (x == FUTEX_WAKE || x == FUTEX_REQUEUE))
 			return R(nr, a, b, c, d, e, f);
 		return emu_futex(nr == NR_futex_time64, (volatile int *)a, b, c, d,
 		                 (volatile int *)e, f);
