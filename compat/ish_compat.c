@@ -30,16 +30,18 @@ hidden void __ish_jit_map(long, long, unsigned long, unsigned long, long);
  * emu_dontneed), timer_create (259: iSH accepts SIGEV_SIGNAL but never
  * fires it), open and openat (5, 295: some /proc files, see
  * ish_views.c), mmap2, mprotect and munmap (192, 125, 91: writable and
- * executable memory, see ish_traps.c), and futex and futex_time64 (240,
- * 422: see futex_wait). __ish_vsyscall and __ish_cp_pre skip the real call for these
+ * executable memory, see ish_traps.c), futex and futex_time64 (240, 422:
+ * see futex_wait), and statx and faccessat2 (383, 439: stubs in iSH that
+ * fail with ENOSYS; musl tries statx before every stat). __ish_vsyscall and __ish_cp_pre skip the real call for these
  * and pass -ENOSYS. */
 static int nnp;
 hidden unsigned char __ish_skip[512] = { [5] = 1, [91] = 1, [125] = 1, [174] = 1, [192] = 1, [219] = 1,
-                                        [240] = 1, [259] = 1, [295] = 1, [422] = 1 };
+                                        [240] = 1, [259] = 1, [295] = 1, [383] = 1, [422] = 1, [439] = 1 };
 
 /* i386 syscall numbers (fixed ABI). */
 #define NR_open                 5
 #define NR_read                 3
+#define NR_getpid               20
 #define NR_write                4
 #define NR_close                6
 #define NR_fcntl64              221
