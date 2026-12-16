@@ -41,3 +41,28 @@ musl's libc patched by the ish-compat apk trigger.
   stack between threads, which made Go programs crash or hang.
 - `patch-libc --undo` restores Alpine's libc exactly; `--check` reports
   the state and reads only the ELF headers.
+- `fix-code` turns sites of instructions iSH lacks into direct calls to
+  the layer's emulation (about 2 us instead of a 30 us signal), guarded
+  by `ISH_ABI_MARK`; `scripts/insn-probe.sh` generates the table of such
+  instructions. Stubs can take a following branch, and code addresses in
+  data are found from relocations in position-independent files, so
+  fewer sites are refused.
+- Same-length run-time fixes (rep prefixes) are also written back to the
+  file, so later processes never trap there.
+- In Go programs, `fix-code` makes syscalls iSH lacks return ENOSYS
+  instead of SIGSYS (Go's os/exec probes pidfd_open): gh, git-lfs and
+  the go tool can start processes.
+- Code that JITs rewrite in place takes effect: writable and executable
+  memory stays read-only but for four pages, and a write fault drops the
+  page's stale translations. npm install and Express work.
+- Shared futex waits are capped at 10 ms (iSH loses wakeups between
+  processes), and recvmsg reports every passed fd: Python's
+  multiprocessing works with fork, spawn and forkserver.
+- Interfaces through netlink and SIOCGIF* ioctls (`ip addr`,
+  getifaddrs, Node's os.networkInterfaces), and /proc/loadavg,
+  /proc/net/dev, /proc/PID/statm and /proc/stat's cpu fields (procps
+  uptime, psutil).
+- `ish-strace`: a syscall log from the layer (`ISH_STRACE=FILE`).
+- statx and faccessat2 are skipped (stubs in iSH): one syscall per stat.
+- Login shells set `OPENBLAS_CORETYPE=Northwood` and `OPENSSL_ia32cap`
+  without SSE2: numpy's dgemm 14x and RSA 2.7x faster in iSH.

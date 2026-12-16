@@ -51,10 +51,17 @@ exactly.
    `__clock_gettime64`: musl answers through iSH's vDSO, which rejects
    some clocks; the wrapper retries those through the emulation.
 
-The fixup (`ish_compat.c`) only sees calls that failed. A call that
-succeeds is never touched, so when an iSH version gains a feature the
+The fixup (`ish_compat.c`) mostly sees calls that failed. A call that
+succeeds is not touched, so when an iSH version gains a feature the
 emulation simply stops running. A number that failed once is recorded
-in `__ish_skip`, and later calls go straight to the emulation.
+in `__ish_skip`, and later calls go straight to the emulation. A few
+numbers are in `__ish_skip` from the start, because their successful
+calls matter too: rt_sigaction (see below), open and openat (some /proc
+files), mmap2, mprotect and munmap (writable code, below), futex (shared
+waits, below), and statx and faccessat2, which iSH answers with ENOSYS
+anyway. With `ISH_STRACE=FILE` set, every number goes this way and each
+call is logged to FILE; `ish-strace` shows that log with syscall names,
+since iSH has no ptrace for strace.
 
 ## iSH versions
 
@@ -95,6 +102,57 @@ upgrades. A copy stays in `/usr/share/ish-compat/` for reinstalling.
 A newer layer comes with a newer image, or with the `.apk` attached to
 each release.
 
+## Kernel views iSH lacks
+
+Some failures are not missing syscalls but missing or empty views of
+the kernel, and apps only need a plausible answer (`ish_views.c`):
+
+- Networking belongs to iOS; iSH passes sockets through but has no
+  netlink, no interface ioctls and no /proc/net. Apps only list
+  interfaces and addresses. The layer reports `lo` and `eth0`, which
+  holds the addresses iOS picks for outgoing traffic (a UDP connect,
+  which sends nothing, then getsockname). A NETLINK_ROUTE socket is the
+  read end of a pipe whose write end is closed: iSH fails every socket
+  call and write() on it with EBADF, which brings the call to the layer,
+  and poll() finds it readable. Link, address and route dumps are
+  answered.
+- /proc/loadavg and /proc/net/dev are missing, /proc/PID/statm is all
+  zeros and /proc/stat's cpu line has four of ten fields. Opening one
+  gives a pipe holding the text; seeking it back to 0, as procps does
+  with a kept fd, refills it.
+
+## Code that changes after iSH translated it
+
+iSH translates code a page at a time and drops a page's translations
+only when the page is unmapped or written by the kernel (a copy-on-write
+fault, /proc/PID/mem); the emulated program's own stores never drop
+them. Two consequences:
+
+- The layer's own run-time patches write the patched pages to a
+  temporary file and map it over the old pages with MAP_FIXED, which
+  replaces them in one step. A fix of the same length (a rep prefix
+  turned into a ds prefix, prefixes reordered) is also written to the
+  file the code came from, so later processes never trap there.
+- A JIT that writes code into writable and executable memory runs stale
+  code (V8: Node.js and npm). iSH ignores PROT_EXEC and PROT_READ, so
+  the only fault available is a write to a read-only page. The layer
+  keeps such memory read-only except for the four pages written last. A
+  write elsewhere faults; the handler rewrites one byte of the page
+  through /proc/PID/mem, which drops its translations and gives it a
+  private copy atomically, makes it writable and makes the oldest open
+  page read-only again. Any change to the memory map closes all four. A
+  page rewritten after it ran, while it is still open, keeps stale code;
+  V8 rarely does that, and npm install and Express now pass.
+
+## Memory shared between processes
+
+iSH keys futexes by process and address, so a FUTEX_WAKE from another
+process never reaches a waiter on shared memory (named semaphores,
+process-shared pthread objects; Python's multiprocessing hung). Shared
+waits, those without FUTEX_PRIVATE, last at most 10 ms and then report a
+wakeup. Every futex user must tolerate spurious wakeups: it checks the
+value and waits again.
+
 ## Instruction emulation
 
 The SIGILL handler decodes the faulting instruction and computes it in C.
@@ -122,16 +180,6 @@ Two iSH limits show through on the signal path:
   flags with `popf`, so later executions are right.
 - iSH computes `fsin`/`fcos` in double precision, which the fptan and
   fsincos emulation uses.
-
-## Code patching at run time
-
-iSH keeps running code it has already translated when that code is
-overwritten in place, but drops translations of pages that are
-unmapped. So all run-time patches (the gs-prefix repair, rep-prefix
-repair, instruction translation) write the patched pages to a temporary
-file and map it over the old pages with MAP_FIXED. That replaces them in
-one step, and other threads never see a gap. The stubs live in fresh
-pages that iSH has never translated.
 
 ## Instructions iSH executes wrongly
 
@@ -172,14 +220,16 @@ emulated, so the analysis is built around what is cheap in iSH:
 
 1. One pass over the code finds the byte 0F with `repne scasb`, which
    iSH runs as a native loop (about 270 MB/s, twice a C loop). Only the
-   pairs 0F 12, 0F 16, 0F C2, 0F C6 can start a wrong instruction, and a
-   cheap check on the following bytes (register form, immediate) keeps
-   about one candidate per 100 KB of code.
+   pairs 0F 12, 0F 16, 0F C2, 0F C6 can start a wrong instruction, and
+   the opcodes in `ish_insn.h` one iSH lacks; a cheap check on the
+   following bytes keeps few candidates. In Go programs the pair CD 80
+   (`int $0x80`) is a candidate too.
 2. Only the function around a candidate is decoded, from its start
-   (from `.eh_frame_hdr` and the symbol tables), so the instruction
-   boundaries are those of a full linear sweep. On the 1,264 ELF files
-   of the full test image it finds exactly the sites a full sweep finds,
-   while decoding 1 to 6% of the code.
+   (from `.eh_frame_hdr`, the symbol tables, and Go's `.gopclntab`,
+   whose offsets start at the text address in Go's moduledata), so the
+   instruction boundaries are those of a full linear sweep. On the
+   1,264 ELF files of the full test image it finds exactly the sites a
+   full sweep finds, while decoding 1 to 6% of the code.
 3. A fix of the same length (`shufpd` swap) is written in place: 5
    bytes. Other fixes are longer. The site becomes `jmp stub` and the
    stub, in a new segment at the end of the file, runs the correct code
@@ -187,11 +237,16 @@ emulated, so the analysis is built around what is cheap in iSH:
    instructions with it, if they are straight-line code that no branch
    can enter: direct jumps from anywhere in the file (E9 and 0F 8x byte
    patterns, again found with `repne scasb`), short jumps near the site,
-   and the jump tables of the function (read from the displacements of
-   its memory operands). A function with an indirect jump whose table
-   cannot be found keeps its sites unfixed.
+   code addresses in data (in a position-independent file, only words
+   that an R_386_RELATIVE relocation covers), and the jump tables of the
+   function (read from the displacements of its memory operands). A
+   function with an indirect jump whose table cannot be found keeps its
+   sites unfixed. A stub can also take a following jump, conditional
+   jump or return, re-encoded.
 4. Writes are in place: the stubs, then the program header (the PT_NOTE
-   entry becomes the stub segment's PT_LOAD), then the sites. Every
+   entry becomes the stub segment's PT_LOAD; Go's linker puts PT_NOTE
+   first, so there a header is appended after the others, in the free
+   bytes after the table), then the sites. Every
    fix gives the result the original gives on a real CPU, so any prefix
    of these writes leaves a correct file, and the file stays correct on
    any x86 CPU. Only a file that a running process has mapped (checked
@@ -206,16 +261,33 @@ emulated, so the analysis is built around what is cheap in iSH:
 | `movhlps s,d` | `unpckhpd s,d; pshufd $0x4e,d,d`; same register: `pshufd $0xee` |
 | `shufps` masks iSH gets wrong | `pshufd` on d, then a `shufps` whose first two lanes stay put; same register: `pshufd` |
 | `cmppd`, `cmpps` | `cmpsd`/`cmpss` per lane, through 48 or 64 bytes of stack below %esp (moved first, so a signal cannot overwrite it) |
+| an instruction iSH lacks (dynamic files) | a call to the layer's emulator through `%gs:16` when the word before `__ish_vsyscall` is `ISH_ABI_MARK`, else the instruction itself |
+| `int $0x80` in Go code | -ENOSYS for a syscall missing from iSH's table when CPUID leaf 1 has SSE2 without SSE (only iSH's CPU), else the syscall |
 
 The replacements use only instructions iSH executes correctly, and
-change no flags. On the full test image, 98.4% of the 17,636 wrong
-sites are fixed; the rest sit where no stub can go safely. Checks:
-`tests/unit/fixseq.c` compares every form with native output inside
-iSH, and running the Python suite natively before and after fixing every
-binary of the image gives identical results.
+change no flags. On the full test image, all but 79 of the 17,636 wrong
+sites are fixed, and 39,403 of the 40,185 sites of instructions iSH
+lacks; the rest sit where no stub can go safely. Every replacement runs
+the original instruction or its exact result on a real CPU or without
+the layer. `tests/probe/insn-probe.c` (run by `scripts/insn-probe.sh`) checks
+every 0F, 0F 38 and 0F 3A encoding natively and in iSH and generates
+`ish_insn.h`. Checks: `tests/unit/fixseq.c` and `emuseq.c` compare
+every form with native output inside iSH, and running the Python suite
+natively before and after fixing every binary of the image gives
+identical results, through the layer and without it.
 
 `apk audit` lists rewritten files as changed; `apk fix PKG` restores
 Alpine's file, and the trigger then fixes it again.
+
+## CPU feature choices
+
+iSH's CPUID reports SSE2 without SSE, and its x87 is slow. Libraries
+that pick code by CPUID then choose badly: OpenBLAS took its Pentium III
+kernels, which compute doubles on the x87, and OpenSSL's SSE2
+big-number code is slower in iSH than its integer code. The login
+profile sets `OPENBLAS_CORETYPE=Northwood` and `OPENSSL_ia32cap`
+without SSE2 when they are unset (numpy dgemm 14x faster, RSA-2048
+signatures 2.7x).
 
 ## Testing
 

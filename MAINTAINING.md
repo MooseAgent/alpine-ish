@@ -153,9 +153,12 @@ iSH under the Linux build, December 2026: getppid 0.5 us, clock_gettime
 execution, an emulated short instruction (signal path) 20 to 35 us.
 
 The rules the code follows: nothing on the path of a successful syscall
-except one table lookup; anything that would trap repeatedly is patched
-once (skip table, translated instructions, prefix repairs); patched code
-goes in through a page remap, never an in-place write.
+except one table lookup (a few numbers in `__ish_skip` from the start
+pass through a short C check); anything that would trap repeatedly is
+patched once (skip table, translated instructions, prefix repairs, and
+`fix-code` stubs that call the emulation directly); patched code goes in
+through a page remap, never an in-place write, because iSH keeps running
+the old translation of code that is written in place.
 
 ## Changing the layer
 
@@ -180,6 +183,20 @@ goes in through a page remap, never an in-place write.
   `fix-code -r` over the image, which must give the same results.
 - Code in the signal handlers must not use the SSE or x87 instructions it
   emulates. `ish_traps.c` disables vectorization for that reason.
+- `compat/ish_insn.h` is generated: `scripts/insn-probe.sh ROOTFS` (a
+  test rootfs with the current layer, for example
+  `.cache/rootfs-<version>-full` after `scripts/test.sh`) runs every 0F,
+  0F 38 and 0F 3A encoding natively and in iSH, writes the table of
+  instructions iSH lacks that the layer emulates correctly, and the
+  table of syscalls iSH has (from `kernel/calls.c` of `ISH_COMMIT`).
+  Run it after changing the emulation or `ISH_COMMIT`. An encoding the
+  layer gets wrong is left out of the table, so `fix-code` keeps it on
+  the trap path; fix the emulation, then probe again.
+- `fix-code` stubs call the layer only when the word before
+  `__ish_vsyscall` is `ISH_ABI_MARK` (`compat/ish_abi.h`). Change that
+  value whenever the stub calling convention changes, so files fixed
+  for the old one fall back to the original instruction instead of
+  calling a layer that expects something else.
 
 ## New Alpine branch
 
@@ -214,6 +231,9 @@ it locally: `ISH_COMMIT=master scripts/test.sh smoke <version>`.
 - musl could change `__syscall_cp_asm` or how it takes AT_SYSINFO. Both
   have been stable for over ten years. `patch-libc` refuses rather than
   guess.
-- An iSH App Store update could change behaviour. The layer only acts on
-  failed calls and faulting instructions, so new iSH features make it do
-  less, not break.
+- An iSH App Store update could change behaviour. The layer mostly acts
+  on failed calls and faulting instructions, so new iSH features make it
+  do less, not break. Exceptions to recheck: the made-up /proc files
+  and interfaces (each only when iSH's own is missing or empty), the
+  10 ms cap on shared futex waits, the read-only treatment of writable
+  code, and the syscall table in `ish_insn.h` that Go stubs use.

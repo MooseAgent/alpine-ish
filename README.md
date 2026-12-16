@@ -34,9 +34,22 @@ whenever apk installs a new musl. The patch adds:
 - a fix for iSH dropping a `gs` prefix that comes before an
   operand-size prefix (thread-local storage in Rust programs, Node,
   LLVM)
+- code written by JITs (V8 in Node.js) takes effect; iSH would run the
+  old translation
+- wakeups between processes on shared memory (Python's multiprocessing)
+  and fd passing of more than three fds
+- network interfaces for `ip addr`, getifaddrs and Node, and the /proc
+  files procps and psutil read (/proc/loadavg, /proc/net/dev, statm,
+  the cpu line of /proc/stat)
+- `ish-strace COMMAND`, a syscall log for programs using musl, since
+  strace needs ptrace, which iSH lacks
 
 Programs that do not use musl's shared libc (static binaries, Go
-programs) run without the layer. They behave as on stock Alpine in iSH.
+programs) run without the layer. `fix-code` still rewrites the
+instructions iSH gets wrong in them, and in Go programs makes syscalls
+iSH lacks return ENOSYS instead of killing the program. Login shells
+also set `GODEBUG`, `OPENBLAS_CORETYPE` and `OPENSSL_ia32cap` for iSH
+(see `/etc/profile.d/ish-compat.sh`).
 
 `/usr/libexec/ish-compat/patch-libc --check` shows whether the layer is
 in place. `apk del ish-compat` restores Alpine's libc byte for byte;
@@ -50,11 +63,11 @@ failures come from iSH itself and only a new iSH release can fix them.
 SSE instructions that iSH computes wrongly without any error (`cmpps`,
 `cmppd`, register `movlhps`/`movhlps`, some `shufps` and `shufpd`
 masks) are rewritten in installed binaries by `fix-code`, from the apk
-trigger; about 98% of them can be, the rest stay wrong. Go
-programs need `GODEBUG=asyncpreemptoff=1`, which login shells set; the
-static `go` tool can still crash. Node.js runs, but `npm install` fails,
-and Node crashes outright on upstream iSH master. `/proc/loadavg` is
-missing. See [docs/ish-bugs.md](docs/ish-bugs.md).
+trigger; all but about 0.5% of them can be. Go programs need
+`GODEBUG=asyncpreemptoff=1`, which login shells set; `go build` still
+fails. strace does not run (no ptrace); `ish-strace` covers programs
+that use musl. Node.js crashes on upstream iSH master. See
+[docs/ish-bugs.md](docs/ish-bugs.md).
 
 Each release lists its test results: unit tests of the layer, about
 75 command-line checks, 40 Python checks, and a launch sweep that starts
