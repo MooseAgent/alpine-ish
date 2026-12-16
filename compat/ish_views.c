@@ -15,9 +15,11 @@
  * route through it; other dumps are empty and other requests fail with
  * EOPNOTSUPP.
  *
- * /proc/loadavg and /proc/net/dev are missing and /proc/PID/statm is all
- * zeros. Opening them gives a pipe with the text; seeking such a pipe
- * back to 0 (procps keeps the fd and does that) refills it.
+ * /proc/loadavg and /proc/net/dev are missing, /proc/PID/statm is all
+ * zeros, and the cpu line of /proc/stat has four of the ten fields
+ * (psutil's cpu_times needs seven). Opening them gives a pipe with the
+ * text; seeking such a pipe back to 0 (procps keeps the fd and does
+ * that) refills it.
  */
 
 #include <errno.h>
@@ -468,7 +470,7 @@ static long if_ioctl(unsigned long cmd, unsigned char *r)
 
 /* ---- /proc files ---- */
 
-enum { V_LOADAVG = 1, V_NETDEV, V_STATM };
+enum { V_LOADAVG = 1, V_NETDEV, V_STATM, V_STAT };
 
 static unsigned long hexv(const char **pp, const char *end)
 {
@@ -519,9 +521,29 @@ static void statm(struct out *o, int pid)
 	putu(o, text, 0), puts_(o, " 0 "), putu(o, data, 0), puts_(o, " 0\n");
 }
 
+/* /proc/stat with each cpu line padded with zeros to ten fields */
+static void pstat(struct out *o)
+{
+	char buf[2048];
+	long fd = R(NR_open, "/proc/stat", O_CLOEXEC, 0, 0, 0, 0), n = 0, got;
+	while (fd >= 0 && n < (long)sizeof buf && (got = R(NR_read, fd, buf + n, sizeof buf - n, 0, 0, 0)) > 0) n += got;
+	if (fd >= 0) R(NR_close, fd, 0, 0, 0, 0, 0);
+	for (const char *p = buf, *end = buf + (n > 0 ? n : 0), *nl; p < end; p = nl + 1) {
+		if (!(nl = memchr(p, '\n', end - p))) nl = end;
+		int fields = -1, cpu = nl - p > 3 && p[0] == 'c' && p[1] == 'p' && p[2] == 'u';
+		for (const char *q = p; q < nl; q++)
+			if (*q != ' ' && (q == p || q[-1] == ' ')) fields++;
+		while (p < nl && o->p < o->end) *o->p++ = *p++;
+		while (cpu && fields++ < 10) puts_(o, " 0");
+		puts_(o, "\n");
+	}
+}
+
 static void fill(struct out *o, int kind, int pid)
 {
-	if (kind == V_LOADAVG) {
+	if (kind == V_STAT) {
+		pstat(o);
+	} else if (kind == V_LOADAVG) {
 		uint32_t si[16];   /* struct sysinfo (i386) */
 		R(NR_sysinfo, si, 0, 0, 0, 0, 0);
 		putload(o, si[1]), puts_(o, " "), putload(o, si[2]), puts_(o, " "), putload(o, si[3]);
@@ -549,7 +571,7 @@ static void fill(struct out *o, int kind, int pid)
 /* fd reading text of the given kind; replaces fd old if >= 0 */
 static long vfile(int kind, int pid, int flags, long old)
 {
-	char text[1024];
+	char text[2048];
 	struct out o = { text, text + sizeof text };
 	int p[2];
 	fill(&o, kind, pid);
@@ -584,6 +606,18 @@ static long proc_open(long r, const char *path, int flags)
 	if (r == -ENOENT && prefix(path, "loadavg") && !path[7]) return vfile(V_LOADAVG, 0, flags, -1);
 	if (r == -ENOENT && prefix(path, "net/dev") && !path[7]) return vfile(V_NETDEV, 0, flags, -1);
 	if (r < 0) return r;
+	if (prefix(path, "stat") && !path[4]) {
+		/* only if iSH gives fewer than ten fields */
+		char b[64];
+		long n = R(NR_read, r, b, sizeof b, 0, 0, 0), sp = 0;
+		for (long i = 0; i < n && b[i] != '\n'; i++) sp += b[i] == ' ' && i && b[i - 1] != ' ';
+		if (n > 3 && b[0] == 'c' && sp < 10) {
+			R(NR_close, r, 0, 0, 0, 0, 0);
+			return vfile(V_STAT, 0, flags, -1);
+		}
+		R(NR_lseek, r, 0, 0, 0, 0, 0);
+		return r;
+	}
 	int pid = 0;
 	if (prefix(path, "self/")) path += 5;
 	else {
