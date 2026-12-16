@@ -5,8 +5,6 @@ cmpltps_r	# iSH runs cmpps as cmppd (docs/ish-bugs.md); cannot be trapped
 cmpleps_r	# same
 fptan	# iSH computes fsin/fcos in double precision; the emulation uses them
 fsincos	# same
-ptest_z	# iSH sigreturn keeps the old CF (docs/ish-bugs.md)
-ptest_c	# same
 movlhps	# iSH reads a general register as memory for movlhps/movhlps (iSH patch 0002)
 movhlps	# same
 shufps0xb1	# iSH shufps overwrites dst while reading it (iSH patch 0002)

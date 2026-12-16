@@ -1,7 +1,7 @@
 # SIGILL entry for the iSH SSE emulation (see ish_traps.c).
 # iSH keeps no SSE state in signal frames, so save xmm0-7 before any C
 # code can clobber them, let __ish_emu_sse update the saved copy, and
-# load it back before returning to the sigreturn trampoline.
+# load it back before returning (through __ish_sigreturn).
 .text
 .global __ish_sigill
 .hidden __ish_sigill
@@ -35,7 +35,7 @@ __ish_sigill:
 	movups 96(%esp),%xmm6
 	movups 112(%esp),%xmm7
 	leave
-	ret
+	jmp __ish_sigreturn
 .size __ish_sigill,.-__ish_sigill
 
 # SIGSYS entry: iSH builds up to at least 1.3.2 (the App Store version)
@@ -71,8 +71,28 @@ __ish_sigsys:
 	movups 96(%esp),%xmm6
 	movups 112(%esp),%xmm7
 	leave
-	ret
+	jmp __ish_sigreturn
 .size __ish_sigsys,.-__ish_sigsys
+
+# Return from a handler installed with SA_SIGINFO, at the point where it
+# would "ret" to the sigreturn trampoline. iSH's rt_sigreturn restores
+# eflags but keeps CF and OF from before the call (it does not re-expand
+# its lazy flags), so code interrupted between a compare and its jump
+# could branch the wrong way. popfl sets CF and OF properly; the
+# rt_sigreturn then leaves them as they are and restores the rest.
+# The flags are at uc.uc_mcontext.eflags: 4+4+4+128 (sig, pinfo, puc,
+# info) + 20 (uc_flags, uc_link, uc_stack) + 64 into the frame.
+.global __ish_sigreturn
+.hidden __ish_sigreturn
+.type __ish_sigreturn,@function
+__ish_sigreturn:
+	addl $4,%esp            # the return address, as "ret" would
+	pushl 224(%esp)
+	popfl
+	movl $173,%eax          # rt_sigreturn
+	int $128
+.size __ish_sigreturn,.-__ish_sigreturn
+
 
 # Translated instruction: an emulated instruction of 5 or more bytes is
 # overwritten, once, with a jump to a per-site stub (see translate_site
